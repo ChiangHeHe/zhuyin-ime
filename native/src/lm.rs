@@ -9,7 +9,12 @@ extern "system" {
     fn MapViewOfFile(m: isize, access: u32, hi: u32, lo: u32, n: usize) -> *const u8;
     fn UnmapViewOfFile(p: *const u8) -> i32;
     fn CloseHandle(h: isize) -> i32;
+    fn PrefetchVirtualMemory(proc_: isize, n: usize, ranges: *const Range, flags: u32) -> i32;
 }
+
+/// WIN32_MEMORY_RANGE_ENTRY
+#[repr(C)]
+struct Range(*const u8, usize);
 
 /// 唯讀映射整個檔案：頁面算檔案映射（可共用、閒置時 Windows 可以修剪），不算私有記憶體。
 /// drop 時解除映射
@@ -31,6 +36,9 @@ impl Mapping {
             if p.is_null() {
                 return Err(format!("{path}: MapViewOfFile 失敗"));
             }
+            // 很久沒用時檔案已不在快取，第一句解碼會一頁一頁從硬碟讀（2026-12-21 冷啟動最慢一鍵 128ms）。
+            // 先把整個檔排成循序預讀：非同步、不進工作集、不算私有記憶體；失敗就照舊按需讀
+            PrefetchVirtualMemory(-1, 1, &Range(p, len), 0);
             Ok((Mapping(p), len))
         }
     }

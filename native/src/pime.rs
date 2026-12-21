@@ -1687,6 +1687,39 @@ fn respond(be: &mut Backend, line: &str) -> Option<String> {
     Some(format!("PIME_MSG|{client}|{}", Value::Object(reply)))
 }
 
+/// exp.rs layers：真的後端，L3 開、學習開（暫存目錄的新學習檔，不存檔）
+pub fn bench_backend(data: &str) -> Backend {
+    let adapter = std::env::temp_dir().join("zhuyin-bench-adapter.json");
+    let _ = std::fs::remove_file(&adapter);
+    let mut be = Backend::new(Config {
+        data: data.into(),
+        adapter_file: Some(adapter),
+        l3: true,
+        icon_dir: PathBuf::new(),
+        idle: Duration::from_secs(3600),
+        settings_file: None,
+    });
+    respond(&mut be, r#"c1|{"method":"onActivate","seqNum":0}"#);
+    be
+}
+
+/// 按一個鍵：filterKeyDown＋onKeyDown 兩則（JSON 解析、處理、序列化），回傳毫秒
+pub fn bench_press(be: &mut Backend, code: &str) -> f64 {
+    let vk = (0..256)
+        .find(|&v| code_of(v).as_deref() == Some(code))
+        .unwrap();
+    let t = Instant::now();
+    for m in ["filterKeyDown", "onKeyDown"] {
+        std::hint::black_box(respond(
+            be,
+            &format!(
+                r#"c1|{{"method":"{m}","seqNum":1,"keyCode":{vk},"charCode":0,"keyStates":[]}}"#
+            ),
+        ));
+    }
+    t.elapsed().as_secs_f64() * 1e3
+}
+
 pub fn serve(mut be: Backend) {
     // 另一條執行緒讀 stdin，主迴圈才能在等訊息時順便計時閒置。
     // 用位元組讀：一行壞 UTF-8 不能讓讀取執行緒結束（lines() 會回錯誤）

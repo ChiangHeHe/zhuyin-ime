@@ -1,6 +1,8 @@
 //! 實驗指令（2026-10-30，有錯音節的單字更正）：
 //!   zhuyin-native menu    選字視窗裡 L3 更正字的排法（engine.rs MenuRank）：輸出錯的位置，正解字排第幾
 //!   zhuyin-native habit   模擬有固定打錯習慣的使用者：dev 句的更正讓 L3 學（Channel::learn），量 test 句
+//!   zhuyin-native layers  每層耗時（2026-12-11）：大千逐鍵打評測句，分開計時 L1、L2、L3、L4/L5、refine、
+//!                         引擎其餘、PIME 協定層、送出、載入（layers 函式的註解）
 use crate::decode::{DecodeOptions, Decoder};
 use crate::engine::{menu_order, MenuRank};
 use crate::l3::Channel;
@@ -204,5 +206,247 @@ pub fn habit(dec: &Decoder, legal: &HashSet<String>, samples: &[crate::Sample]) 
             acc(&ch, &|i| typed[i].clone()),
             acc(&ch, &|i| samples[i].syllables.clone()),
         );
+    }
+}
+
+fn ms(t: std::time::Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+/// 平均、p50、p95、p99、最大（毫秒）
+fn stat(name: &str, v: &[f64]) {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let q = |p: f64| s[((s.len() - 1) as f64 * p) as usize];
+    println!(
+        "{name}\t平均 {:.4}\tp50 {:.4}\tp95 {:.4}\tp99 {:.4}\t最大 {:.3}\tn={}",
+        s.iter().sum::<f64>() / s.len() as f64,
+        q(0.5),
+        q(0.95),
+        q(0.99),
+        s[s.len() - 1],
+        s.len()
+    );
+}
+
+fn mean(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
+/// 每層耗時。大千逐鍵打 colloquial＋written（音節全合法的句子），設定同 PIME 預設：L3 開、refine 開。
+/// 這台機器的 CPU 速度幾分鐘內會差到約 2 倍，分開跑的兩輪不能相減（2026-12-11 實測），
+/// 所以每一句輪流跑完下面五種，相減的兩邊在同一句、相隔幾毫秒內量：
+/// 1. 鏡像 ImeEngine 每鍵的路徑，refine 開、關各一次：L1 map_key（空槽位）、L2 CompositionBuffer::on_key、
+///    音節序列有變時 L3 每個音節 expand（引擎每次解碼都整句展開）、L4/L5 decode_in（增量）。
+/// 2. 真的 ImeEngine，學習關：減掉鏡像＝引擎其餘（選字平移、去重、狀態與候選清單）。
+/// 3. 真的 ImeEngine，學習開：減掉 2＝X2（U(w) 加成、加進解碼格的詞）；句尾 commit(0) 另計。
+/// 4. 真的 PIME 後端（學習開）：每鍵 filterKeyDown＋onKeyDown、句尾 Enter。減掉 3＝協定層。
+///    不含 stdin/stdout 管線、PIME DLL 與 PIMELauncher（另一個行程）。
+pub fn layers(data: &str, dec: Decoder, legal: &HashSet<String>, samples: &[crate::Sample]) {
+    use crate::engine::ImeEngine;
+    use crate::keymap::Layout;
+    use std::hint::black_box;
+    use std::time::Instant;
+    let sentences: Vec<Vec<String>> = samples
+        .iter()
+        .filter(|s| s.syllables.iter().all(|y| legal.contains(y)))
+        .map(|s| {
+            s.syllables
+                .iter()
+                .flat_map(|y| Layout::Dachen.syllable_to_key_codes(y))
+                .collect()
+        })
+        .collect();
+    let keys: usize = sentences.iter().map(Vec::len).sum();
+    println!("{} 句、{keys} 鍵", sentences.len());
+
+    // 載入（檔案在快取裡）
+    let t = Instant::now();
+    let lm = crate::lm::BackoffLm::load(&format!("{data}/models/lm.bo.bin")).unwrap();
+    let t_lm = ms(t);
+    let t = Instant::now();
+    let lex = crate::lexicon::Lexicon::load(&format!("{data}/processed/lexicon.bin")).unwrap();
+    let t_lex = ms(t);
+    let t = Instant::now();
+    let mut mdec = Decoder::new(lm, lex, 1.0, 0.5);
+    let t_dec = ms(t);
+    let t = Instant::now();
+    let lg = crate::load_legal(data);
+    let t_legal = ms(t);
+    let t = Instant::now();
+    let ch = Channel::new(lg, Default::default());
+    let t_ch = ms(t);
+    println!(
+        "載入\tlm.bo.bin 映射 {t_lm:.2}\tlexicon.bin {t_lex:.2}\tDecoder::new {t_dec:.2}\tsyllables.json {t_legal:.2}\tL3 Channel::new {t_ch:.2} ms"
+    );
+
+    let fresh = || {
+        let lm = crate::lm::BackoffLm::load(&format!("{data}/models/lm.bo.bin")).unwrap();
+        let lex = crate::lexicon::Lexicon::load(&format!("{data}/processed/lexicon.bin")).unwrap();
+        Decoder::new(lm, lex, 1.0, 0.5)
+    };
+    let engine = |dec: Decoder, learn: bool| {
+        let mut e = ImeEngine::new(dec, legal.clone(), learn.then(crate::x2::UserAdapter::new));
+        e.channel = Some(Channel::new(legal.clone(), Default::default()));
+        e
+    };
+    let mut off = engine(dec, false);
+    let mut on = engine(fresh(), true);
+    let mut be = crate::pime::bench_backend(data);
+    let t = Instant::now();
+    crate::pime::bench_press(&mut be, "KeyA"); // 第一鍵載入引擎
+    let t_first = ms(t);
+    crate::pime::bench_press(&mut be, "Escape");
+
+    // 一句的鏡像：每鍵 [L1, L2, L3, L4/L5]
+    let mirror = |dec: &Decoder, ks: &[String], t: &mut [Vec<f64>; 4]| {
+        let mut comp = crate::slots::CompositionBuffer::new(legal.clone());
+        let mut lat = crate::decode::Lattice::default();
+        let mut last = 0;
+        for code in ks {
+            let s = Instant::now();
+            black_box(Layout::Dachen.map_key(code, &[None; 3]));
+            t[0].push(ms(s));
+            let s = Instant::now();
+            comp.on_key(code);
+            t[1].push(ms(s));
+            let (mut a, mut b) = (0.0, 0.0);
+            let seq = comp.sequence();
+            if seq.len() != last {
+                last = seq.len();
+                let s = Instant::now();
+                let alts: Vec<_> = seq.iter().map(|x| ch.expand(x)).collect();
+                a = ms(s);
+                let o = DecodeOptions {
+                    n_best: 4,
+                    alternatives: Some(&alts),
+                    ..Default::default()
+                };
+                let s = Instant::now();
+                black_box(dec.decode_in(&mut lat, seq, &o));
+                b = ms(s);
+            }
+            t[2].push(a);
+            t[3].push(b);
+        }
+    };
+    let typing = |e: &mut ImeEngine, ks: &[String], t: &mut Vec<f64>, c: &mut Vec<f64>| {
+        for code in ks {
+            let s = Instant::now();
+            black_box(e.on_key(code, None, false));
+            t.push(ms(s));
+        }
+        let s = Instant::now();
+        black_box(e.commit(0));
+        c.push(ms(s));
+    };
+
+    let mut m_on: [Vec<f64>; 4] = Default::default();
+    let mut m_off: [Vec<f64>; 4] = Default::default();
+    let (mut k_off, mut c_off, mut k_on, mut c_on, mut k_pime, mut c_pime) =
+        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    for (round, ks) in std::iter::once(&sentences[0]).chain(&sentences).enumerate() {
+        // 第 0 輪暖身（把映射的模型頁讀進來），丟掉
+        let warm = round == 0;
+        let mut scratch: [Vec<f64>; 4] = Default::default();
+        mdec.refine_margin = Some(0.0);
+        mirror(&mdec, ks, if warm { &mut scratch } else { &mut m_on });
+        mdec.refine_margin = None;
+        mirror(&mdec, ks, if warm { &mut scratch } else { &mut m_off });
+        let (mut a, mut b) = (vec![], vec![]);
+        typing(
+            &mut off,
+            ks,
+            if warm { &mut a } else { &mut k_off },
+            if warm { &mut b } else { &mut c_off },
+        );
+        typing(
+            &mut on,
+            ks,
+            if warm { &mut a } else { &mut k_on },
+            if warm { &mut b } else { &mut c_on },
+        );
+        for code in ks {
+            let t = crate::pime::bench_press(&mut be, code);
+            if !warm {
+                k_pime.push(t);
+            }
+        }
+        let t = crate::pime::bench_press(&mut be, "Enter");
+        if !warm {
+            c_pime.push(t);
+        }
+    }
+
+    let decoding: Vec<f64> = m_on[3].iter().copied().filter(|&x| x > 0.0).collect();
+    println!("--- 每鍵（L3、L4/L5 沒換音節的鍵記 0）");
+    stat("L1 鍵盤映射", &m_on[0]);
+    stat("L2 組字", &m_on[1]);
+    stat("L3 展開", &m_on[2]);
+    stat("L4/L5 解碼（含 refine）", &m_on[3]);
+    stat("L4/L5 只算有解碼的鍵", &decoding);
+    stat("L4/L5 解碼（refine 關）", &m_off[3]);
+    stat("引擎 學習關", &k_off);
+    stat("引擎 學習開", &k_on);
+    stat("PIME 後端 學習開", &k_pime);
+    let parts = mean(&m_on[1]) + mean(&m_on[2]) + mean(&m_on[3]);
+    println!("--- 平均拆解（ms／鍵）");
+    println!("L1\t{:.4}", mean(&m_on[0]));
+    println!("L2（含 L1）\t{:.4}", mean(&m_on[1]));
+    println!("L3\t{:.4}", mean(&m_on[2]));
+    println!("L4/L5 不含 refine\t{:.4}", mean(&m_off[3]));
+    println!("refine\t{:.4}", mean(&m_on[3]) - mean(&m_off[3]));
+    println!("引擎其餘\t{:.4}", mean(&k_off) - parts);
+    println!("X2\t{:.4}", mean(&k_on) - mean(&k_off));
+    println!("協定層\t{:.4}", mean(&k_pime) - mean(&k_on));
+    println!(
+        "p50 差（沒解碼的鍵）：協定層 {:.4}",
+        median(&k_pime) - median(&k_on)
+    );
+    println!("--- 送出（每句）");
+    stat("commit 學習關", &c_off);
+    stat("commit 學習開", &c_on);
+    stat("PIME Enter", &c_pime);
+    println!("第一鍵含載入（PIME）\t{t_first:.2} ms");
+    let s = Instant::now();
+    let j = on.adapter.as_ref().unwrap().to_json();
+    println!("X2 學習檔序列化\t{:.2} ms（{} 位元組）", ms(s), j.len());
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    s[s.len() / 2]
+}
+
+/// 冷啟動（2026-12-21）：真的 PIME 後端（L3 開、空學習檔），第一鍵含載入，接著打三句，
+/// 印每句第一鍵、其餘鍵總和、最慢一鍵與記憶體。要量檔案不在快取的情形：先用 robocopy /J（不經快取）
+/// 把 data 複製一份，ZHUYIN_DATA 指過去；在 main 載入解碼器之前分派，免得先把檔案讀進快取。
+pub fn cold(data: &str) {
+    use crate::keymap::Layout;
+    let mut be = crate::pime::bench_backend(data);
+    for (i, s) in crate::load_samples("eval/colloquial.jsonl")
+        .iter()
+        .take(3)
+        .enumerate()
+    {
+        let keys: Vec<String> = s
+            .syllables
+            .iter()
+            .flat_map(|y| Layout::Dachen.syllable_to_key_codes(y))
+            .collect();
+        let t: Vec<f64> = keys
+            .iter()
+            .map(|k| crate::pime::bench_press(&mut be, k))
+            .collect();
+        let enter = crate::pime::bench_press(&mut be, "Enter");
+        println!(
+            "句 {i}（{} 鍵）\t第一鍵 {:.1}\t其餘總和 {:.1}\t最慢 {:.1}\tEnter {enter:.1} ms",
+            t.len(),
+            t[0],
+            t[1..].iter().sum::<f64>(),
+            t[1..].iter().copied().fold(0.0, f64::max)
+        );
+        crate::mem(&format!("句 {i} 後"));
     }
 }

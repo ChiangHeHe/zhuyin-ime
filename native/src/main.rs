@@ -15,7 +15,7 @@
 //!                                           ZHUYIN_L3=1 開 L3，或 ZHUYIN_L3_SCALE＝s（代價 × s，可加 ZHUYIN_L3_NASAL、ZHUYIN_L3_MAXALTS）；
 //!                                           ZHUYIN_INCR=1 逐音節比對增量解碼與全量解碼（不同就 panic），印每步延遲
 //!   zhuyin-native dump <out> [nBest] [l3]   同 debug-decode-dump.ts 的格式：`詞|詞\t分數[\t讀音]`
-//!   zhuyin-native menu | habit              實驗：選字視窗的更正字排法、學使用者的打錯習慣（exp.rs）
+//!   zhuyin-native menu | habit | layers | cold  實驗：選字視窗的更正字排法、學使用者的打錯習慣、每層耗時、冷啟動（exp.rs）
 //!   zhuyin-native keys <out>                L1/L2：評測句的大千按鍵 → 音節序列
 //!   zhuyin-native l3 <in> <out> <s>         L3：解碼 debug-native-parity.ts 倒出的有錯輸入
 //!   zhuyin-native replay <events> <out> [adapter-out]
@@ -355,6 +355,9 @@ fn main() {
             "data".into()
         }
     });
+    if args.get(1).map(String::as_str) == Some("cold") {
+        return exp::cold(&data);
+    }
     if is_pime {
         let adapter_file = match std::env::var("ZHUYIN_ADAPTER") {
             Ok(f) if f == "off" => None,
@@ -665,6 +668,7 @@ fn main() {
         }
         Some("menu") => exp::menu(&dec, &legal, &eval_samples()),
         Some("habit") => exp::habit(&dec, &legal, &eval_samples()),
+        Some("layers") => exp::layers(&data, dec, &legal, &eval_samples()),
         Some("l3") => {
             // 每行一句有錯輸入（音節以空白分隔）→ 每行 top-1 的詞序與分數
             let input = std::fs::read_to_string(&args[2]).unwrap();
