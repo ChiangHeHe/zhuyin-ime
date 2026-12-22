@@ -23,7 +23,7 @@
 #
 # 警告：絕對不要停掉 PIMELauncher.exe（/quit 或結束行程）。PIME 2.0.0-beta 的 PIMETextService.dll 連不上啟動器時，
 # 會在每個載入它的程式裡丟出沒人接的 C++ 例外（handleRpcResponse 對 null 呼叫 json::value()），Explorer 會一秒當一次。
-# 所以更新時不停 PIME：執行中的 zhuyin-native.exe 與映射中的 lm.bo.bin 不能覆寫但可以改名，
+# 所以更新時不停 PIME：執行中的 zhuyin-native.exe 與映射中的 lm.bo.bin、lexicon.bin 不能覆寫但可以改名，
 # 先把舊檔改名成 *.old-<時間>，再放新檔；模型在下次載入時換新。執行檔：PIME v2.0.0-beta2 以上時結束舊的
 # zhuyin-native（Restart-Backend，PIMELauncher 會開新版），更舊的 PIME 要重新登入才換新。
 param(
@@ -99,7 +99,7 @@ function Source-Files {
 }
 
 # 放一個檔案，中間不會有「沒有這個檔」的空窗：先複製成 .new，舊檔改名成 *.old-<時間>（執行中的執行檔、
-# 映射中的模型不能覆寫但可以改名），再把 .new 改名過去；最後一步失敗就把舊檔改回來。內容相同就不動
+# 映射中的模型、詞典不能覆寫但可以改名），再把 .new 改名過去；最後一步失敗就把舊檔改回來。內容相同就不動
 function Put-File([string]$from, [string]$to) {
   New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
   if ((Test-Path $to) -and (Get-FileHash $from).Hash -eq (Get-FileHash $to).Hash) { return }

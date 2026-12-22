@@ -1,5 +1,5 @@
-//! 退回式語言模型 lm.bo.bin 的唯讀移植：packages/lm/src/backoff.ts（BackoffLM）
-//! 與 hashtable.ts（雜湊、PerfectTable）。雜湊逐 UTF-16 碼元餵入（JS charCodeAt），結果與 TS 逐位元相同。
+//! 退回式語言模型 lm.bo.bin（第 2 版，ZYLMBO02）的唯讀移植：packages/lm/src/backoff.ts（BackoffLM）
+//! 與 hashtable.ts（雜湊、PackedTable）。雜湊逐 UTF-16 碼元餵入（JS charCodeAt），結果與 TS 逐位元相同。
 use serde_json::Value;
 use std::os::windows::io::AsRawHandle;
 
@@ -17,11 +17,11 @@ extern "system" {
 struct Range(*const u8, usize);
 
 /// 唯讀映射整個檔案：頁面算檔案映射（可共用、閒置時 Windows 可以修剪），不算私有記憶體。
-/// drop 時解除映射
-struct Mapping(*const u8);
+/// drop 時解除映射。lm.bo.bin、lexicon.bin 共用
+pub(crate) struct Mapping(pub(crate) *const u8);
 
 impl Mapping {
-    fn open(path: &str) -> Result<(Mapping, usize), String> {
+    pub(crate) fn open(path: &str) -> Result<(Mapping, usize), String> {
         let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
         let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
         const PAGE_READONLY: u32 = 2;
@@ -134,46 +134,59 @@ fn pick(h: u32, n: usize) -> usize {
     ((h as f64) * (n as f64) / 4294967296.0).floor() as usize
 }
 
-enum Fp {
-    U16(&'static [u16]),
-    U32(&'static [u32]),
-}
-enum Col {
-    U8(&'static [u8]),
-    U16(&'static [u16]),
+/// 位元緊密的陣列（低位元在前）。切片從陣列起點一路到檔尾：一次讀 8 位元組，
+/// 讀過陣列尾的位元會被遮掉（第 1 版的陣列沒有補 0，後面接的是別的陣列或碼本）
+struct Bits(&'static [u8]);
+
+impl Bits {
+    /// 從第 pos 位元起的 n 位元（n ≤ 57）
+    fn get(&self, pos: usize, n: u32) -> u64 {
+        let i = pos >> 3;
+        let w = u64::from_le_bytes(self.0[i..i + 8].try_into().unwrap());
+        (w >> (pos & 7)) & ((1u64 << n) - 1)
+    }
 }
 
-/// 最小完美雜湊表（hashtable.ts PerfectTable），陣列直接指進模型檔的映射。
+/// 一個欄位：第 i 筆在 bits 的第 i·stride+off 位元起、n 位元
+struct Field {
+    bits: Bits,
+    stride: usize,
+    off: usize,
+    n: u32,
+}
+
+impl Field {
+    fn get(&self, i: usize) -> u64 {
+        self.bits.get(i * self.stride + self.off, self.n)
+    }
+}
+
+/// 最小完美雜湊表（hashtable.ts PackedTable／PerfectTable），陣列直接指進模型檔的映射。
+/// 第 2 版每槽一筆紀錄（指紋、欄 0、欄 1… 同一處）；第 1 版指紋、各欄是各自的陣列。指紋 0＝空槽。
 /// 'static 是假的：只在擁有映射的 BackoffLm 活著時有效，不能拿出 BackoffLm 外
 struct Table {
     seed: u32,
-    pilots: &'static [u16],
-    fp: Fp,
-    cols: Vec<Col>,
+    nb: usize,
+    ns: usize,
+    pilots: Field,
+    fp: Field,
+    cols: Vec<Field>,
     luts: Vec<&'static [f64]>,
 }
 
 impl Table {
     fn found(&self, (h1, h2): (u32, u32), col: usize) -> f64 {
-        let b = pick(fmix(h2 ^ self.seed), self.pilots.len());
-        let p = self.pilots[b] as u32;
-        let ns = match self.fp {
-            Fp::U16(f) => f.len(),
-            Fp::U32(f) => f.len(),
-        };
-        let s = pick(fmix(h1 ^ (p + 1).wrapping_mul(0x9e37_79b1) ^ self.seed), ns);
-        let hit = match self.fp {
-            Fp::U16(f) => f[s] as u32 == ((h2 >> 16).max(1)),
-            Fp::U32(f) => f[s] == h2.max(1),
-        };
-        if !hit {
+        let b = pick(fmix(h2 ^ self.seed), self.nb);
+        let p = self.pilots.get(b) as u32;
+        let s = pick(
+            fmix(h1 ^ (p + 1).wrapping_mul(0x9e37_79b1) ^ self.seed),
+            self.ns,
+        );
+        // 指紋＝h2 的高 n 位元（0 改成 1）；第 1 版 16 位元時就是 (h2 >> 16).max(1)
+        if self.fp.get(s) != ((h2 as u64) >> (32 - self.fp.n)).max(1) {
             return 0.0;
         }
-        let code = match self.cols[col] {
-            Col::U8(c) => c[s] as usize,
-            Col::U16(c) => c[s] as usize,
-        };
-        self.luts[col][code]
+        self.luts[col][self.cols[col].get(s) as usize]
     }
 }
 
@@ -245,64 +258,159 @@ impl BackoffLm {
     }
 
     /// BackoffLM.save 的格式：magic、u32 標頭長度、JSON 標頭，之後是 8 位元組對齊的陣列。
+    /// 讀第 2 版（ZYLMBO02，位元緊密）與第 1 版（ZYLMBO01）：安裝後換回上一版時，
+    /// 還在跑的新執行檔會在閒置卸載後讀到舊模型（native/pime/install.ps1 -Rollback）
     pub fn load(path: &str) -> Result<BackoffLm, String> {
         let (map, len) = Mapping::open(path)?;
         // 映射起點按頁對齊，檔內陣列 8 位元組對齊，typed view 可以直接指進去
         let buf: &'static [u8] = unsafe { std::slice::from_raw_parts(map.0, len) };
-        if &buf[..8] != b"ZYLMBO01" {
-            return Err(format!("{path} 不是退回式模型"));
-        }
+        let v2 = match buf.get(..8) {
+            Some(b"ZYLMBO02") => true,
+            Some(b"ZYLMBO01") => false,
+            _ => return Err(format!("{path} 不是退回式模型")),
+        };
         let hlen = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
         let h: Value = serde_json::from_slice(&buf[12..12 + hlen]).map_err(|e| e.to_string())?;
         let base = (12 + hlen).div_ceil(8) * 8;
-        let view = |b: &Value| -> (*const u8, usize) {
-            let off = b[0].as_u64().unwrap() as usize;
-            let n = b[1].as_u64().unwrap() as usize;
-            (buf[base + off..base + off + n].as_ptr(), n)
-        };
-        fn cast<T>((p, n): (*const u8, usize)) -> &'static [T] {
-            assert_eq!(p as usize % std::mem::align_of::<T>(), 0);
-            unsafe { std::slice::from_raw_parts(p as *const T, n / std::mem::size_of::<T>()) }
-        }
-        let table = |t: &Value| -> Table {
-            let arrays = t["arrays"].as_array().unwrap();
-            let bits = t["bits"].as_u64().unwrap();
-            Table {
-                seed: t["seed"].as_u64().unwrap() as u32,
-                pilots: cast(view(&arrays[0])),
-                fp: if t["fpBits"].as_u64() == Some(32) {
-                    Fp::U32(cast(view(&arrays[1])))
-                } else {
-                    Fp::U16(cast(view(&arrays[1])))
-                },
-                cols: arrays[2..]
-                    .iter()
-                    .map(|a| {
-                        if bits == 16 {
-                            Col::U16(cast(view(a)))
-                        } else {
-                            Col::U8(cast(view(a)))
-                        }
-                    })
-                    .collect(),
-                luts: t["luts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|a| cast(view(a)))
-                    .collect(),
+        let bad = || format!("{path}：表的長度或位元數不合");
+        // 陣列 → (檔內起點, 位元組數)
+        let blob = |b: &Value| -> Result<(usize, usize), String> {
+            let o = base + b[0].as_u64().ok_or_else(bad)? as usize;
+            let n = b[1].as_u64().ok_or_else(bad)? as usize;
+            if o + n > len {
+                return Err(bad());
             }
+            Ok((o, n))
         };
-        let expert = |x: &Value| Expert {
-            uni: table(&x["uni"]),
-            bi: table(&x["bi"]),
-            tri: table(&x["tri"]),
-            unseen: x["unseen"].as_f64().unwrap(),
+        // count 筆、每筆 stride 位元（從 off 起 n 位元）：要裝得進陣列，讀最後一筆的 8 位元組不能超過檔尾
+        let field = |b: &Value, count: usize, stride: usize, off: usize, n: u32| {
+            let (o, bytes) = blob(b)?;
+            let last = count.max(1) - 1;
+            let end = last * stride + off + n as usize;
+            if n > 57 || end > bytes * 8 || o + (last * stride + off) / 8 + 8 > len {
+                return Err(bad());
+            }
+            Ok(Field {
+                bits: Bits(&buf[o..]),
+                stride,
+                off,
+                n,
+            })
+        };
+        let lut = |b: &Value| -> Result<&'static [f64], String> {
+            let (o, n) = blob(b)?;
+            let p = buf[o..].as_ptr();
+            assert_eq!(p as usize % 8, 0);
+            Ok(unsafe { std::slice::from_raw_parts(p as *const f64, n / 8) })
+        };
+        let num = |t: &Value, k: &str| t[k].as_u64().ok_or_else(bad).map(|x| x as usize);
+        let table = |t: &Value| -> Result<Table, String> {
+            let luts = t["luts"].as_array().ok_or_else(bad)?;
+            let luts: Vec<&'static [f64]> = luts.iter().map(lut).collect::<Result<_, _>>()?;
+            let (nb, ns, pilots, fp, cols);
+            if v2 {
+                (nb, ns) = (num(t, "nb")?, num(t, "ns")?);
+                let pb = num(t, "pilotBits")?;
+                pilots = field(&t["pilots"], nb, pb, 0, pb as u32)?;
+                let fb = num(t, "fpBits")?;
+                let cb: Vec<usize> = t["colBits"]
+                    .as_array()
+                    .ok_or_else(bad)?
+                    .iter()
+                    .map(|n| n.as_u64().map(|n| n as usize).ok_or_else(bad))
+                    .collect::<Result<_, _>>()?;
+                let rb = fb + cb.iter().sum::<usize>();
+                if !(1..=32).contains(&fb) {
+                    return Err(bad());
+                }
+                fp = field(&t["recs"], ns, rb, 0, fb as u32)?;
+                let mut off = fb;
+                cols = cb
+                    .iter()
+                    .map(|&n| {
+                        off += n;
+                        field(&t["recs"], ns, rb, off - n, n as u32)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+            } else {
+                let a = t["arrays"].as_array().ok_or_else(bad)?;
+                let fb = if t["fpBits"].as_u64() == Some(32) {
+                    32
+                } else {
+                    16
+                };
+                let cb = num(t, "bits")?;
+                if a.len() < 2 {
+                    return Err(bad());
+                }
+                (nb, ns) = (blob(&a[0])?.1 / 2, blob(&a[1])?.1 / (fb / 8));
+                pilots = field(&a[0], nb, 16, 0, 16)?;
+                fp = field(&a[1], ns, fb, 0, fb as u32)?;
+                cols = a[2..]
+                    .iter()
+                    .map(|c| field(c, ns, cb, 0, cb as u32))
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            if luts.len() != cols.len() {
+                return Err(bad());
+            }
+            Ok(Table {
+                seed: num(t, "seed")? as u32,
+                nb,
+                ns,
+                pilots,
+                fp,
+                cols,
+                luts,
+            })
+        };
+        let expert = |x: &Value| -> Result<Expert, String> {
+            Ok(Expert {
+                uni: table(&x["uni"])?,
+                bi: table(&x["bi"])?,
+                tri: table(&x["tri"])?,
+                unseen: x["unseen"].as_f64().ok_or_else(bad)?,
+            })
         };
         Ok(BackoffLm {
-            word: expert(&h["word"]),
-            char: expert(&h["char"]),
+            word: expert(&h["word"])?,
+            char: expert(&h["char"])?,
             _map: map,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bits_cross_byte_fields() {
+        // 0b1010_1100、0b1111_1111：第 2 位元起 4 位元＝1011，第 6 位元起 4 位元跨位元組＝1110
+        static B: [u8; 10] = [0b1010_1100, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+        let b = super::Bits(&B);
+        assert_eq!(b.get(2, 4), 0b1011);
+        assert_eq!(b.get(6, 4), 0b1110);
+        assert_eq!(b.get(0, 0), 0);
+        assert_eq!(b.get(8, 8), 0xff);
+    }
+
+    fn write(magic: &[u8], t: &str, data: usize) -> String {
+        use crate::testutil::{pack, temp_file};
+        let ex = format!(r#"{{"uni":{t},"bi":{t},"tri":{t},"unseen":-20}}"#);
+        let f = temp_file("lm.bo.bin");
+        let header = format!(r#"{{"word":{ex},"char":{ex}}}"#);
+        std::fs::write(&f, pack(magic, &header, 8, &vec![0; data])).unwrap();
+        f.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn loads_v1_and_rejects_bad_lengths() {
+        // 第 1 版（換回上一版時會遇到）：讀得進來，全空的表每個查詢都是 unseen
+        let v1 =
+            r#"{"seed":0,"bits":8,"arrays":[[0,8],[8,8],[16,8],[24,8]],"luts":[[32,8],[32,8]]}"#;
+        let lm = super::BackoffLm::load(&write(b"ZYLMBO01", v1, 48)).unwrap();
+        assert_eq!(lm.word_log_prob("你", "", ""), -20.0);
+        // 標頭說的槽數比紀錄陣列大：載入就回錯，不是查詢時才 panic
+        let bad = r#"{"seed":0,"nb":1,"ns":100000,"pilotBits":0,"pilots":[0,9],"fpBits":12,"colBits":[4,3],"recs":[0,9],"luts":[[0,8],[0,8]]}"#;
+        assert!(super::BackoffLm::load(&write(b"ZYLMBO02", bad, 16)).is_err());
     }
 }

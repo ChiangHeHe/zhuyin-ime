@@ -8,7 +8,7 @@ use crate::lm::BackoffLm;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn temp_file(ext: &str) -> std::path::PathBuf {
+pub fn temp_file(ext: &str) -> std::path::PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join("zhuyin-native-test");
     std::fs::create_dir_all(&dir).unwrap();
@@ -18,7 +18,7 @@ fn temp_file(ext: &str) -> std::path::PathBuf {
 }
 
 /// 魔術字＋u32 標頭長度＋JSON 標頭，資料區從 align 的倍數開始
-fn pack(magic: &[u8], header: &str, align: usize, data: &[u8]) -> Vec<u8> {
+pub fn pack(magic: &[u8], header: &str, align: usize, data: &[u8]) -> Vec<u8> {
     let mut out = magic.to_vec();
     out.extend((header.len() as u32).to_le_bytes());
     out.extend(header.as_bytes());
@@ -72,9 +72,11 @@ pub fn lexicon(entries: &[(&str, &str)], poly: &[(&str, &str)]) -> Lexicon {
         ("wOff", w_off.iter().flat_map(|x| x.to_le_bytes()).collect()),
     ];
     let (mut data, mut layout) = (vec![], serde_json::Map::new());
+    // 各段 4 位元組對齊（同 TS toBytes；Rust 直接指進映射）
     for (name, bytes) in segs {
         layout.insert(name.into(), serde_json::json!([data.len(), bytes.len()]));
         data.extend(bytes);
+        data.resize(data.len().div_ceil(4) * 4, 0);
     }
     let header = serde_json::Value::Object(layout).to_string();
     let f = temp_file("lexicon.bin");
@@ -82,13 +84,13 @@ pub fn lexicon(entries: &[(&str, &str)], poly: &[(&str, &str)]) -> Lexicon {
     Lexicon::load(f.to_str().unwrap()).unwrap()
 }
 
-/// 每張表都只有一格、指紋 0（永遠不中），所以每個詞、每個字都是 unseen
+/// 每張表都只有一格、紀錄全 0（指紋 0 永遠不中），所以每個詞、每個字都是 unseen
 pub fn flat_lm(unseen: f64) -> BackoffLm {
-    let t = r#"{"seed":0,"bits":8,"fpBits":16,"arrays":[[0,8],[0,8],[0,8],[0,8]],"luts":[[0,8],[0,8]]}"#;
+    let t = r#"{"seed":0,"nb":1,"ns":1,"pilotBits":0,"pilots":[0,9],"fpBits":12,"colBits":[4,3],"recs":[0,9],"luts":[[0,8],[0,8]]}"#;
     let ex = format!(r#"{{"uni":{t},"bi":{t},"tri":{t},"unseen":{unseen}}}"#);
     let header = format!(r#"{{"word":{ex},"char":{ex}}}"#);
     let f = temp_file("lm.bo.bin");
-    std::fs::write(&f, pack(b"ZYLMBO01", &header, 8, &[0; 8])).unwrap();
+    std::fs::write(&f, pack(b"ZYLMBO02", &header, 8, &[0; 16])).unwrap();
     BackoffLm::load(f.to_str().unwrap()).unwrap()
 }
 

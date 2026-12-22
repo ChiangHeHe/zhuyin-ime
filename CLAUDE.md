@@ -46,7 +46,7 @@ NODE_OPTIONS=--max-old-space-size=34000 npx tsx packages/lm/src/train.ts data/pr
 `data/raw`, `data/models`, `data/user` are gitignored. The engine reads `data/models/lm.bo.bin`, `data/processed/lexicon.bin`, `data/processed/syllables.json`.
 
 - `train.ts` 輸出逐行 `.tsv`（`section\tcount\tkey`），不是 JSON：大模型超過 V8 單一字串上限。`LanguageModel.load` 兩種都讀。
-- `lm.bo.bin`（引擎唯一讀的模型）：退回式模型（`packages/lm/src/backoff.ts` `BackoffLM`），存好算完的 KN 機率與退回權重，查詢不算 KN。`NODE_OPTIONS=--max-old-space-size=12000 npx tsx packages/lm/src/shrink.ts [保留筆數百萬=12]`（約 4 分鐘）從 lm.tsv 建：加權差異剪枝（Seymore–Rosenfeld）、重算退回權重、8 位元均勻碼本、16 位元指紋，四表權重 `LM_SHRINK_WEIGHTS` 預設 1:1:2:2。預設 12M 筆：大表 46MB、句 76.1／79.4（計數模型 lm.bin 220MB、76.4／79.8）。表裡 0 代表「沒存」：機率欄不能量化成 0（P≈1 會被當成沒存），一元表的鍵要含 `cont`（EOS 只在那裡）。比較不同設定：各建一個 bo.bin，`ZHUYIN_LM=<檔> zhuyin-native eval`；`debug-bo-diff.ts` 沿正解逐詞比 KN 與退回式機率。
+- `lm.bo.bin`（引擎唯一讀的模型）：退回式模型（`packages/lm/src/backoff.ts` `BackoffLM`），存好算完的 KN 機率與退回權重，查詢不算 KN。`NODE_OPTIONS=--max-old-space-size=12000 npx tsx packages/lm/src/shrink.ts [保留筆數百萬=12]`（約 4 分鐘）從 lm.tsv 建：加權差異剪枝（Seymore–Rosenfeld）、重算退回權重，四表權重 `LM_SHRINK_WEIGHTS` 預設 1:1:2:2；存成位元緊密的第 2 版（`ZYLMBO02`，`hashtable.ts` `PackedTable`）：`LM_PACK=指紋:機率:退回:一元` 位元，預設 `10/14/8/8:4:3:8`（指紋依序詞二／詞三／字二／字三：誤中傷害主要在詞三元；二、三元表 k-means 碼本，一元表均勻、指紋不減）。預設 12M 筆：檔案 28.8MB、句 79.2／85.8／82.5（第 1 版 16 位元指紋＋8 位元碼 51.6MB、79.0／85.4／82.7；docs/MEMORY.md §12）。來源給 `.bin` 時只重新打包（幾秒）。引擎讀第 1、2 版。表裡 0 代表「沒存」：機率欄不能量化成 0（P≈1 會被當成沒存），一元表的鍵要含 `cont`（EOS 只在那裡）。比較不同設定：各建一個 bo.bin，`ZHUYIN_LM=<檔> zhuyin-native eval`；`debug-bo-diff.ts` 沿正解逐詞比 KN 與退回式機率。
 - 詞典索引：`core/src/lexicon.ts` `LexiconIndex`（音節編號＋typed array，格式 `ZYLEX002`）；`data-pipeline` 的 `lexbin`（`src/build/lexbin.ts`，`data:lexicon` 最後一步）從 lexicon.jsonl 建 `lexicon.bin`，寫入走暫存檔＋改名。Rust `native/src/lexicon.rs` 唯讀。
 - `LanguageModel` 的 `.bin` 格式（`save`／`readBin`）與 `quant`／`mph` 載入選項是 TS 引擎時代的計數模型打包，現在只剩測試在用（`pack.ts`、`lmOptionsFromEnv` 已刪）。
 - 二元／三元表是 typed array 雜湊表（`packages/lm/src/hashtable.ts`），不是 JS Map（改回 Map 會讓每次 major GC 掃描數千萬物件）。訓練（`train.ts`）仍用 Map，需要 `--max-old-space-size=34000`。
@@ -55,11 +55,11 @@ NODE_OPTIONS=--max-old-space-size=34000 npx tsx packages/lm/src/train.ts data/pr
 - 有字的音節打錯（魔跳出→沒跳出）：解碼後的單字局部修正 `refine`（預設開；上一鍵已更正的字加 `refine_sticky` 3 防退回，`ZHUYIN_FLIP=1 eval` 數退回）、選字視窗的更正字排法 `MenuRank`、學打錯習慣 `Channel::learn`；實驗指令 `zhuyin-native menu`／`habit`（`exp.rs`），數字見 docs/MEMORY.md §8。
 - 挖詞：`npx tsx packages/data-pipeline/scripts/mine-words.ts [lm.tsv] [lexicon.jsonl] [mined.jsonl]`（約 3 分鐘）從 lm.tsv 的詞計數挖常用複合詞 → `data/processed/mined.jsonl`（provenance=mined），`npm run data:lexicon` 合併進詞典；之後要重訓 lm.tsv、重建 lm.bo.bin 新詞才有機率。門檻與數字見 docs/MEMORY.md §7。
 - 記憶體分析、微軟注音的宿主方式、縮小方案、挖詞與中英混打的實驗：`docs/MEMORY.md`（檔頭是現況表，下面是依日期的實驗紀錄）。PIME 的架構、協定、後端生命週期、當機事故：`docs/PIME-NOTES.md`。安裝到 PIME 的教學：`docs/PIME-INSTALL.md`。
-- 已量過、不要重試：開放定址 fp=32 句 −1.5／−2.6（查不到的鍵約 0.7% 誤中）；load 0.9 慢約 25%；q6／q4 有損；mmap 對 TS 的雜湊表無效（10 句內讀到 91–100% 的頁）；送出後接著打時沿用剛送出的末兩詞當前文，使用紀錄重播修好 17、弄壞 25（docs/MEMORY.md §11）。
+- 已量過、不要重試：開放定址 fp=32 句 −1.5／−2.6（查不到的鍵約 0.7% 誤中）；第 2 版所有表同一個指紋位元數時 10 位元錯句 +15、8 位元 +39，依階數分（二元 13–14、三元 11–12）同大小下比全表 12 位元多錯 5 句，機率欄 k-means 3 位元口語 −1.2，依上下文分區的排法只在短時間省工作集（§12）；load 0.9 慢約 25%；q6／q4 有損；mmap 對 TS 的雜湊表無效（10 句內讀到 91–100% 的頁）；送出後接著打時沿用剛送出的末兩詞當前文，使用紀錄重播修好 17、弄壞 25（docs/MEMORY.md §11）。
 
 ### Engine (`native/`)
 
-L1–L5、L3、X2、`ImeEngine`（`engine.rs`）、PIME 後端協定（`pime.rs`）；打字中私有記憶體約 13–15MB（`lm.bo.bin` 記憶體映射，`docs/PROJECT.md` §5）。指令從 repo 根目錄跑，`ZHUYIN_DATA=<data>`（預設 `data`），用法見 `native/src/main.rs` 檔頭：
+L1–L5、L3、X2、`ImeEngine`（`engine.rs`）、PIME 後端協定（`pime.rs`）；打字中私有記憶體約 5–7MB（`lm.bo.bin`、`lexicon.bin` 都是記憶體映射，`docs/PROJECT.md` §5、docs/MEMORY.md §12）。指令從 repo 根目錄跑，`ZHUYIN_DATA=<data>`（預設 `data`），用法見 `native/src/main.rs` 檔頭：
 
 - `eval [fails-out]`：`eval/colloquial`、`written`、`mixed` 的句準（dev＝偶數句／test＝奇數句）、字準、N-best oracle、延遲。一設定一行程，用環境變數換設定：`ZHUYIN_A`（預設 1）、`ZHUYIN_GAMMA`、`ZHUYIN_POLY`、`ZHUYIN_POLY_MINOR`、`ZHUYIN_BEAM`、`ZHUYIN_NBEST`、`ZHUYIN_LM`；L3：`ZHUYIN_NOISE=key,cog`（`noise.rs` 注入合成錯誤，每句種子 1000+i）配 `ZHUYIN_L3=1` 或 `ZHUYIN_L3_SCALE=s`（代價 × s，另有 `_NASAL`、`_MAXALTS`），會多印「有錯的句子」與涵蓋率；`ZHUYIN_EVAL=<檔,…>` 換評測檔；`ZHUYIN_INCR=1` 逐音節比對增量解碼（`decode.rs` `Lattice`，`ImeEngine` 每鍵用它）與全量解碼，不同就 panic，並印每步延遲（改 `decode_in` 後必跑）。不讀 adapter.json。
 - `usage <usage.jsonl> [eval-out]`：使用紀錄的統計（不用改就對、每 100 字選字修正、最常改的字、L3 更正）；eval-out 轉成評測集格式（音節照實際打的）。紀錄由總控台的「使用紀錄」開關打開（config `usageLog`，預設關），每次送出 `ImeEngine` 往 `usage_lines` 加一行（`engine.rs` `usage_record`，有選字時另解碼一次求原本的第一名），`pime.rs` `flush_usage` 在每則請求後附加到設定檔旁的 `usage.jsonl`，超過 10MB 留後一半。

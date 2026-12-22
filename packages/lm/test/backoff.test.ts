@@ -87,4 +87,32 @@ describe('BackoffLM', () => {
       expect(sum(bo)).toBeCloseTo(sum(full), 2);
     }
   });
+
+  it('緊密格式：不減位元與原表逐位元相同；減位元後有存的不會變成沒存；轉兩次與轉一次相同；存讀檔不變', async () => {
+    const { tsv, full, dir } = await fixture();
+    const scores = await scoreNgrams(full, tsv);
+    const bo = await buildBackoff(full, tsv, scores, { theta: 0, bits: 8 });
+    const lossy = { fp: 12, prob: 2, backoff: 1, uni: 4 };
+    const exact = bo.pack();
+    const small = bo.pack(lossy);
+    const twice = exact.pack(lossy);
+    const file = path.join(dir, 'lm.bo.bin');
+    await small.save(file);
+    const re = await BackoffLM.load(file);
+    expect(small.bytes).toBeLessThan(exact.bytes);
+    for (const w of WORDS)
+      for (const c1 of CTX)
+        for (const c2 of CTX) {
+          const p = small.wordLogProb(w, c1, c2);
+          expect(exact.wordLogProb(w, c1, c2)).toBe(bo.wordLogProb(w, c1, c2));
+          expect(twice.wordLogProb(w, c1, c2)).toBe(p);
+          expect(re.wordLogProb(w, c1, c2)).toBe(p);
+          expect(p).toBeLessThan(0);
+          for (const [x, y] of [[c2, w]] as const)
+            if (bo.word.bi.get2(x, y, 0)) expect(small.word.bi.get2(x, y, 0)).toBeLessThan(0);
+        }
+    expect(re.charSequenceLogProb('xyx', ['', ''])).toBe(
+      small.charSequenceLogProb('xyx', ['', '']),
+    );
+  });
 });

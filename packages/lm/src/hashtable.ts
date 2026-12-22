@@ -360,11 +360,11 @@ export class PerfectTable implements CountTable {
     readonly luts: Float64Array[],
   ) {}
 
-  private static bucket(seed: number, nb: number): number {
+  static bucket(seed: number, nb: number): number {
     return pick(fmix((h2 ^ seed) >>> 0), nb);
   }
 
-  private static slot(pilot: number, seed: number, ns: number): number {
+  static slot(pilot: number, seed: number, ns: number): number {
     return pick(fmix((h1 ^ Math.imul(pilot + 1, 0x9e3779b1) ^ seed) >>> 0), ns);
   }
 
@@ -512,5 +512,261 @@ export class PerfectTable implements CountTable {
       cols as Array<Uint8Array | Uint16Array>,
       luts ?? cols.map(() => codebook(bits).lut),
     );
+  }
+}
+
+/** 讀 a 從第 pos 位元起的 n 位元（n ≤ 32，低位元在前） */
+export function getBits(a: Uint8Array, pos: number, n: number): number {
+  const i = Math.floor(pos / 8);
+  const sh = pos % 8;
+  let v = 0;
+  for (let k = 0, mul = 1; k * 8 < sh + n; k++, mul *= 256) v += a[i + k]! * mul;
+  return Math.floor(v / 2 ** sh) % 2 ** n;
+}
+
+function setBits(a: Uint8Array, pos: number, n: number, v: number): void {
+  for (let j = 0; j < n; j++, v = Math.floor(v / 2))
+    if (v % 2) a[Math.floor((pos + j) / 8)]! |= 1 << ((pos + j) % 8);
+}
+
+/** n 筆 bits 位元的緊密陣列；尾端多留 8 個 0 位元組，讀的一方可以一次讀 8 位元組不越界 */
+function packedBytes(n: number, bits: number): Uint8Array {
+  return new Uint8Array(Math.ceil((n * bits) / 8) + 8);
+}
+
+/**
+ * 碼重新量化成 2^q 格（lm.bo.bin 第 2 版）。vals：用到的碼的值（遞增），w：筆數。
+ * uniform：均勻碼本（一元表；同 logCodebook）；否則依筆數加權的最佳一維 k-means（DP，二、三元表）。
+ * 精確的 0（退回權重「沒存」）自成一格，機率欄的代表值是負值的加權平均，不會變成 0。
+ * 與 native/src/lm.rs 曾有的模擬開關（2026-12-22，docs/MEMORY.md §12）逐位元相同。
+ */
+function requantize(vals: number[], w: number[], q: number, uniform: boolean): number[] {
+  const k = 2 ** q;
+  if (uniform) {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of vals) {
+      min = Math.min(min, v);
+      max = Math.max(max, v);
+    }
+    const step = max > min ? (max - min) / (k - 1) : 1;
+    const centers = Array.from({ length: k }, (_, c) => min + c * step);
+    if (vals.includes(0)) centers[Math.round(-min / step)] = 0;
+    return vals.map((v) => {
+      if (v === 0) return 0;
+      let i = 0;
+      while (i < k && centers[i]! < v) i++;
+      if (i === 0) return centers[0]!;
+      if (i === k) return centers[k - 1]!;
+      return v - centers[i - 1]! <= centers[i]! - v ? centers[i - 1]! : centers[i]!;
+    });
+  }
+  const nz = vals.flatMap((v, i) => (v !== 0 ? [i] : []));
+  const g = nz.length < vals.length ? k - 1 : k;
+  const out = vals.slice();
+  const n = nz.length;
+  if (n <= g) return out;
+  // DP 是 O(g·n²)：來源是 8 位元碼（n ≤ 256）才算得動
+  if (n > 4096) throw new Error(`k-means 碼本的來源有 ${n} 個值，太多（用 8 位元的來源打包）`);
+  const pw = new Float64Array(n + 1);
+  const px = new Float64Array(n + 1);
+  const pxx = new Float64Array(n + 1);
+  nz.forEach((i, j) => {
+    pw[j + 1] = pw[j]! + w[i]!;
+    px[j + 1] = px[j]! + w[i]! * vals[i]!;
+    pxx[j + 1] = pxx[j]! + w[i]! * vals[i]! * vals[i]!;
+  });
+  const cost = (a: number, b: number): number => {
+    const sx = px[b]! - px[a]!;
+    return pxx[b]! - pxx[a]! - (sx * sx) / (pw[b]! - pw[a]!);
+  };
+  const d = Array.from({ length: g + 1 }, () => new Float64Array(n + 1).fill(Infinity));
+  const from = Array.from({ length: g + 1 }, () => new Uint32Array(n + 1));
+  d[0]![0] = 0;
+  for (let c = 1; c <= g; c++)
+    for (let b = c; b <= n; b++)
+      for (let a = c - 1; a < b; a++) {
+        const v = d[c - 1]![a]! + cost(a, b);
+        if (v < d[c]![b]!) {
+          d[c]![b] = v;
+          from[c]![b] = a;
+        }
+      }
+  for (let c = g, b = n; c >= 1; c--) {
+    const a = from[c]![b]!;
+    const mean = (px[b]! - px[a]!) / (pw[b]! - pw[a]!);
+    for (const i of nz.slice(a, b)) out[i] = mean;
+    b = a;
+  }
+  return out;
+}
+
+/** PackedTable.from 的來源：位移值、指紋、各欄的碼（未壓縮）與各自的位元數 */
+interface Unpacked {
+  seed: number;
+  size: number;
+  pilots: ArrayLike<number>;
+  fp: ArrayLike<number>;
+  srcFp: number;
+  cols: Array<ArrayLike<number>>;
+  srcBits: number[];
+  luts: Float64Array[];
+}
+
+/**
+ * 位元緊密版的最小完美雜湊表（lm.bo.bin 第 2 版）：鍵 → 槽的算法與 PerfectTable 相同，
+ * 但位移值、指紋、各欄都只用需要的位元數，且每槽的指紋與各欄連在同一筆紀錄裡（一次查詢讀一處）。
+ * 紀錄＝指紋（fpBits，h2 高位，0＝空槽）、欄 0、欄 1…，低位元在前。
+ */
+export class PackedTable implements CountTable {
+  readonly recBits: number;
+
+  constructor(
+    readonly ncols: number,
+    readonly size: number,
+    readonly seed: number,
+    readonly nb: number,
+    readonly ns: number,
+    readonly pilotBits: number,
+    readonly pilots: Uint8Array,
+    readonly fpBits: number,
+    readonly colBits: number[],
+    readonly recs: Uint8Array,
+    readonly luts: Float64Array[],
+  ) {
+    this.recBits = colBits.reduce((s, b) => s + b, fpBits);
+  }
+
+  /**
+   * 換成緊密版（來源是 PerfectTable 或另一個 PackedTable）：指紋留高 fpBits 位元，
+   * 各欄重新量化成 colBits[c] 位元（不比來源多；沒給＝不減）。都不減時查詢結果與來源逐位元相同。
+   * uniform：用均勻碼本（一元表），否則 k-means（見 requantize）。
+   */
+  static from(
+    t: PerfectTable | PackedTable,
+    fpBits?: number,
+    colBits: Array<number | undefined> = [],
+    uniform = false,
+  ): PackedTable {
+    const { seed, size, pilots, fp, srcFp, cols, srcBits, luts } =
+      t instanceof PackedTable ? t.unpack() : PackedTable.unpackPerfect(t);
+    fpBits ??= srcFp;
+    const ok = (b: number | undefined, max: number): boolean =>
+      b === undefined || (Number.isInteger(b) && b >= 1 && b <= max);
+    if (!ok(fpBits, srcFp) || !colBits.every((b) => ok(b, 16)))
+      throw new Error(
+        `位元數不合：指紋 ${fpBits}（1..${srcFp}）、各欄 ${colBits.join(',')}（1..16）`,
+      );
+    const nb = pilots.length;
+    const ns = fp.length;
+    let maxP = 0;
+    for (let b = 0; b < nb; b++) maxP = Math.max(maxP, pilots[b]!);
+    const pilotBits = maxP ? 32 - Math.clz32(maxP) : 0;
+    const P = packedBytes(nb, pilotBits);
+    for (let b = 0; b < nb; b++) setBits(P, b * pilotBits, pilotBits, pilots[b]!);
+    const qb = cols.map((_, c) => Math.min(colBits[c] ?? srcBits[c]!, srcBits[c]!));
+    // 不減位元時沿用原碼與原碼本（未用到的碼也留著，與原表逐位元相同）
+    const keep = qb.map((q, c) => q === srcBits[c]);
+    const recBits = qb.reduce((s, b) => s + b, fpBits);
+    if (recBits > 57) throw new Error(`每槽 ${recBits} 位元，超過讀取端的 57`);
+    // 減位元的欄：舊碼 → 新碼、新碼本
+    const books = cols.map((col, c) => {
+      if (keep[c]) return { code: new Uint32Array(0), lut: luts[c]! };
+      const lut = luts[c]!;
+      const cnt = new Float64Array(lut.length);
+      for (let s = 0; s < ns; s++) if (fp[s]) cnt[col[s]!]!++;
+      const used = [...cnt.keys()].filter((i) => cnt[i]! > 0);
+      const vals = used.map((i) => lut[i]!);
+      const reps = requantize(
+        vals,
+        used.map((i) => cnt[i]!),
+        qb[c]!,
+        uniform,
+      );
+      const newLut = Float64Array.from(new Set(reps)).sort();
+      const code = new Uint32Array(lut.length);
+      used.forEach((i, j) => (code[i] = newLut.indexOf(reps[j]!)));
+      return { code, lut: newLut };
+    });
+    const R = packedBytes(ns, recBits);
+    for (let s = 0; s < ns; s++) {
+      if (!fp[s]) continue;
+      const pos = s * recBits;
+      setBits(R, pos, fpBits, fp[s]! >>> (srcFp - fpBits) || 1);
+      let off = fpBits;
+      cols.forEach((col, c) => {
+        setBits(R, pos + off, qb[c]!, keep[c] ? col[s]! : books[c]!.code[col[s]!]!);
+        off += qb[c]!;
+      });
+    }
+    const out = books.map((b) => b.lut);
+    return new PackedTable(cols.length, size, seed, nb, ns, pilotBits, P, fpBits, qb, R, out);
+  }
+
+  private static unpackPerfect(t: PerfectTable): Unpacked {
+    const { seed, size, bits, arrays } = t.dump();
+    const [pilots, fp, ...cols] = arrays as Array<Uint8Array | Uint16Array | Uint32Array>;
+    const srcFp = fp!.BYTES_PER_ELEMENT * 8;
+    return {
+      seed,
+      size,
+      pilots: pilots!,
+      fp: fp!,
+      srcFp,
+      cols,
+      srcBits: cols.map(() => bits),
+      luts: t.luts,
+    };
+  }
+
+  private unpack(): Unpacked {
+    const R = this.recBits;
+    const pilots = Uint32Array.from({ length: this.nb }, (_, b) =>
+      getBits(this.pilots, b * this.pilotBits, this.pilotBits),
+    );
+    const fp = Uint32Array.from({ length: this.ns }, (_, s) =>
+      getBits(this.recs, s * R, this.fpBits),
+    );
+    let off = this.fpBits;
+    const cols = this.colBits.map((n) => {
+      const at = off;
+      off += n;
+      return Uint32Array.from({ length: this.ns }, (_, s) => getBits(this.recs, s * R + at, n));
+    });
+    const { seed, size, fpBits: srcFp, colBits: srcBits, luts } = this;
+    return { seed, size, pilots, fp, srcFp, cols, srcBits, luts };
+  }
+
+  get(key: string, col = 0): number {
+    hashKey(key);
+    return this.found(col);
+  }
+
+  get2(x: string, y: string, col = 0): number {
+    hash2(x, y);
+    return this.found(col);
+  }
+
+  get3(x: string, y: string, z: string, col = 0): number {
+    hash3(x, y, z);
+    return this.found(col);
+  }
+
+  private found(col: number): number {
+    const b = PerfectTable.bucket(this.seed, this.nb);
+    const s = PerfectTable.slot(
+      getBits(this.pilots, b * this.pilotBits, this.pilotBits),
+      this.seed,
+      this.ns,
+    );
+    const pos = s * this.recBits;
+    if (getBits(this.recs, pos, this.fpBits) !== (h2 >>> (32 - this.fpBits) || 1)) return 0;
+    let off = this.fpBits;
+    for (let c = 0; c < col; c++) off += this.colBits[c]!;
+    return this.luts[col]![getBits(this.recs, pos + off, this.colBits[col]!)]!;
+  }
+
+  get bytes(): number {
+    return this.pilots.byteLength + this.recs.byteLength;
   }
 }

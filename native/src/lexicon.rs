@@ -1,30 +1,44 @@
 //! 讀音 → 詞 索引 lexicon.bin 的唯讀移植（packages/core/src/lexicon.ts LexiconIndex.fromBytes）。
 //! 執行中新增的詞（使用者造詞、挖詞）放在疊加層，語意同 LexiconIndex.add：接在該讀音清單最後。
+use crate::lm::Mapping;
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub struct Lexicon {
     syl_id: HashMap<String, u16>,
-    /// 所有詞以換行串在一起；第 i 個詞是 text[woff[i]..woff[i+1]-1]
-    text: String,
-    woff: Vec<u32>,
-    rd: Vec<u16>,
-    rd_off: Vec<u32>,
-    wl: Vec<u32>,
-    w_off: Vec<u32>,
-    slots: Vec<i32>,
+    /// 所有詞以換行串在一起；第 i 個詞是 text[start(i)..start(i+1)-1]。
+    /// text、rd、rd_off、wl、w_off 與 poly_set 的字串直接指進 lexicon.bin 的映射（不算私有記憶體，約 6MB）；
+    /// 'static 是假的，只在 _map 活著時有效，不能拿出 Lexicon 外（同 lm.rs Table）
+    text: &'static str,
+    /// 詞的起點（詞數＋1 個，最後一個是結尾）＝wbase[i / 64] + wdelta[i]：
+    /// 一塊 64 個詞跨不到 64KB，u16 就夠（一詞一個 u32 要 1MB）
+    wbase: Vec<u32>,
+    wdelta: Vec<u16>,
+    rd: &'static [u16],
+    rd_off: &'static [u32],
+    wl: &'static [u32],
+    w_off: &'static [u32],
+    /// 讀音 → 鍵編號的開放定址表，負載約 0.8：槽＝鍵編號＋1（kmask 內的低位）｜雜湊的其餘高位，0＝空。
+    /// 先比雜湊高位，查不到的讀音（L3 每句幾千次）幾乎不用去讀 rd；
+    /// TS 取 ≥ n/0.6 的 2 的冪，現在的詞典只用到 0.4、佔 2MB
+    slots: Vec<u32>,
+    kmask: u32,
     /// 第 i 個詞是不是破音單字（有多個讀音的單字）
     pub poly: Vec<bool>,
     /// 破音單字 → 主讀音（詞典的第一個讀音）
-    pub poly_set: HashMap<String, String>,
+    poly_set: HashMap<&'static str, &'static str>,
     /// 疊加層：基本詞典沒有的詞（編號接在基本詞後面）
     added: Vec<String>,
-    /// 加詞時查詞編號用：基本詞依字串排序的編號（第一次加詞才建，約 1MB）、疊加層的詞 → 編號
-    by_text: Vec<u32>,
+    /// 加詞時查詞編號用：基本詞依字串排序的編號（第一次加詞才建；None＝還沒建，
+    /// 空＝詞典的詞本來就依 UTF-8 排好、不重複（lexbin 這樣建），編號本身就是順序，不用多佔約 1MB）、
+    /// 疊加層的詞 → 編號
+    by_text: Option<Vec<u32>>,
     added_id: HashMap<String, u32>,
     /// 已有讀音的新詞（鍵編號 → 詞編號）、全新讀音（音節編號 → 詞編號）
     extra_by_key: HashMap<usize, Vec<u32>>,
     extra_new: HashMap<Vec<u16>, Vec<u32>>,
+    /// 欄位依宣告順序 drop：映射最後
+    _map: Mapping,
 }
 
 fn hash_ids(ids: &[u16]) -> u32 {
@@ -37,7 +51,8 @@ fn hash_ids(ids: &[u16]) -> u32 {
 
 impl Lexicon {
     pub fn load(path: &str) -> Result<Lexicon, String> {
-        let buf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let (map, len) = Mapping::open(path)?;
+        let buf: &'static [u8] = unsafe { std::slice::from_raw_parts(map.0, len) };
         if &buf[..8] != b"ZYLEX002" {
             return Err(format!("{path} 不是詞典索引格式"));
         }
@@ -45,7 +60,7 @@ impl Lexicon {
         let layout: Value =
             serde_json::from_slice(&buf[12..12 + hlen]).map_err(|e| e.to_string())?;
         let base = (12 + hlen).div_ceil(4) * 4;
-        let seg = |name: &str| -> &[u8] {
+        let seg = |name: &str| -> &'static [u8] {
             let o = layout[name][0].as_u64().unwrap() as usize;
             let n = layout[name][1].as_u64().unwrap() as usize;
             &buf[base + o..base + o + n]
@@ -58,85 +73,90 @@ impl Lexicon {
                 s.split('\n').collect()
             }
         };
-        let u16s = |name: &str| {
-            seg(name)
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect()
-        };
-        let u32s = |name: &str| {
-            seg(name)
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect()
-        };
+        // 映射起點按頁對齊、各段 4 位元組對齊（toBytes），typed view 直接指進去
+        fn cast<T>(b: &'static [u8]) -> &'static [T] {
+            assert_eq!(b.as_ptr() as usize % std::mem::align_of::<T>(), 0);
+            unsafe { std::slice::from_raw_parts(b.as_ptr() as *const T, b.len() / size_of::<T>()) }
+        }
 
         let syl_id = lines("syllables")
             .iter()
             .enumerate()
             .map(|(i, s)| (s.to_string(), i as u16))
             .collect();
-        let poly_set: HashMap<String, String> = lines("poly")
+        let poly_set = lines("poly")
             .iter()
             .filter_map(|l| l.split_once('\t'))
-            .map(|(w, r)| (w.to_string(), r.to_string()))
             .collect();
         // 直接沿用 words 段（換行分隔），不逐詞複製
-        let text = std::str::from_utf8(seg("words")).unwrap().to_string();
-        let mut woff = vec![0u32];
-        if !text.is_empty() {
-            woff.extend(text.match_indices('\n').map(|(i, _)| i as u32 + 1));
-            woff.push(text.len() as u32 + 1);
-        }
-        let poly = woff
-            .windows(2)
-            .map(|o| {
-                let w = &text[o[0] as usize..o[1] as usize - 1];
-                w.len() <= 4 && w.chars().count() == 1 && poly_set.contains_key(w)
-            })
-            .collect();
-        let rd: Vec<u16> = u16s("rd");
-        let rd_off: Vec<u32> = u32s("rdOff");
-        // 與 TS 相同的開放定址表（cap ≥ n/0.6 的 2 的冪）
-        let n = rd_off.len() - 1;
-        let mut cap = 16usize;
-        while (cap as f64) < n as f64 / 0.6 {
-            cap *= 2;
-        }
-        let mut slots = vec![-1i32; cap];
-        for k in 0..n {
-            let mut i =
-                hash_ids(&rd[rd_off[k] as usize..rd_off[k + 1] as usize]) as usize & (cap - 1);
-            while slots[i] != -1 {
-                i = (i + 1) & (cap - 1);
+        let text = std::str::from_utf8(seg("words")).unwrap();
+        let (mut wbase, mut wdelta) = (vec![], vec![]);
+        let mut add_start = |o: usize| {
+            if wdelta.len() % 64 == 0 {
+                wbase.push(o as u32);
             }
-            slots[i] = k as i32;
+            let d = o - *wbase.last().unwrap() as usize;
+            wdelta.push(u16::try_from(d).expect("lexicon.bin：64 個詞超過 64KB"));
+        };
+        add_start(0);
+        if !text.is_empty() {
+            for (i, _) in text.match_indices('\n') {
+                add_start(i + 1);
+            }
+            add_start(text.len() + 1);
         }
-        Ok(Lexicon {
+        let rd: &[u16] = cast(seg("rd"));
+        let rd_off: &[u32] = cast(seg("rdOff"));
+        // 查到的鍵與表的大小、排法無關
+        let n = rd_off.len() - 1;
+        let cap = n + n / 4 + 1;
+        let kmask = u32::MAX
+            .checked_shr((n as u32).leading_zeros())
+            .unwrap_or(0);
+        let mut slots = vec![0u32; cap];
+        for k in 0..n {
+            let h = hash_ids(&rd[rd_off[k] as usize..rd_off[k + 1] as usize]);
+            let mut i = h as usize % cap;
+            while slots[i] != 0 {
+                i = if i + 1 == cap { 0 } else { i + 1 };
+            }
+            slots[i] = (h & !kmask) | (k as u32 + 1);
+        }
+        let mut lex = Lexicon {
             syl_id,
             text,
-            woff,
+            wbase,
+            wdelta,
             rd,
             rd_off,
-            wl: u32s("wl"),
-            w_off: u32s("wOff"),
+            wl: cast(seg("wl")),
+            w_off: cast(seg("wOff")),
             slots,
-            poly,
+            kmask,
+            poly: vec![],
             poly_set,
             added: vec![],
-            by_text: vec![],
+            by_text: None,
             added_id: HashMap::new(),
             extra_by_key: HashMap::new(),
             extra_new: HashMap::new(),
-        })
+            _map: map,
+        };
+        lex.poly = (0..lex.base_count() as u32)
+            .map(|i| {
+                let w = lex.word(i);
+                w.len() <= 4 && w.chars().count() == 1 && lex.poly_set.contains_key(w)
+            })
+            .collect();
+        Ok(lex)
     }
 
     fn base_count(&self) -> usize {
-        self.woff.len() - 1
+        self.wdelta.len() - 1
+    }
+
+    fn start(&self, i: usize) -> usize {
+        self.wbase[i / 64] as usize + self.wdelta[i] as usize
     }
 
     /// 詞數（含疊加層新增的）
@@ -147,7 +167,7 @@ impl Lexicon {
     pub fn word(&self, i: u32) -> &str {
         let i = i as usize;
         if i < self.base_count() {
-            &self.text[self.woff[i] as usize..self.woff[i + 1] as usize - 1]
+            &self.text[self.start(i)..self.start(i + 1) - 1]
         } else {
             &self.added[i - self.base_count()]
         }
@@ -162,6 +182,11 @@ impl Lexicon {
                 w.chars().count() == 1 && self.poly_set.contains_key(w)
             }
         }
+    }
+
+    /// 破音單字的主讀音（不是破音單字回 None）
+    pub fn poly_main(&self, w: &str) -> Option<&str> {
+        self.poly_set.get(w).copied()
     }
 
     /// 最長讀音的音節數
@@ -183,18 +208,21 @@ impl Lexicon {
     }
 
     fn find_key(&self, ids: &[u16]) -> Option<usize> {
-        let mask = self.slots.len() - 1;
-        let mut i = hash_ids(ids) as usize & mask;
+        let cap = self.slots.len();
+        let h = hash_ids(ids);
+        let mut i = h as usize % cap;
         loop {
-            let k = self.slots[i];
-            if k == -1 {
+            let s = self.slots[i];
+            if s == 0 {
                 return None;
             }
-            let k = k as usize;
-            if self.rd[self.rd_off[k] as usize..self.rd_off[k + 1] as usize] == *ids {
-                return Some(k);
+            if (s ^ h) & !self.kmask == 0 {
+                let k = (s & self.kmask) as usize - 1;
+                if self.rd[self.rd_off[k] as usize..self.rd_off[k + 1] as usize] == *ids {
+                    return Some(k);
+                }
             }
-            i = (i + 1) & mask;
+            i = if i + 1 == cap { 0 } else { i + 1 };
         }
     }
 
@@ -227,17 +255,39 @@ impl Lexicon {
         found
     }
 
-    /// 詞字串的編號（基本詞典或疊加層）。線性掃描每次約 1ms，載入幾千個使用者詞要好幾秒，所以建排序索引
+    /// 詞字串的編號（基本詞典或疊加層）。線性掃描每次約 1ms，載入幾千個使用者詞要好幾秒，所以二分搜尋
     fn find_word(&mut self, word: &str) -> Option<u32> {
-        if self.by_text.is_empty() {
-            let mut ids: Vec<u32> = (0..self.base_count() as u32).collect();
-            ids.sort_unstable_by(|&a, &b| self.word(a).cmp(self.word(b)));
-            self.by_text = ids;
+        let n = self.base_count() as u32;
+        if self.by_text.is_none() {
+            let sorted = (1..n).all(|i| self.word(i - 1) < self.word(i));
+            self.by_text = Some(if sorted {
+                vec![]
+            } else {
+                let mut ids: Vec<u32> = (0..n).collect();
+                ids.sort_unstable_by(|&a, &b| self.word(a).cmp(self.word(b)));
+                ids
+            });
         }
-        match self.by_text.binary_search_by(|&i| self.word(i).cmp(word)) {
-            Ok(k) => Some(self.by_text[k]),
-            Err(_) => self.added_id.get(word).copied(),
-        }
+        let found = match self.by_text.as_deref().unwrap() {
+            // 恆等排列：直接對詞編號二分（不重複，找到的就是唯一那個）
+            [] => {
+                let (mut lo, mut hi) = (0, n);
+                while lo < hi {
+                    let m = lo + (hi - lo) / 2;
+                    match self.word(m).cmp(word) {
+                        std::cmp::Ordering::Less => lo = m + 1,
+                        std::cmp::Ordering::Greater => hi = m,
+                        std::cmp::Ordering::Equal => return Some(m),
+                    }
+                }
+                None
+            }
+            ids => ids
+                .binary_search_by(|&i| self.word(i).cmp(word))
+                .ok()
+                .map(|k| ids[k]),
+        };
+        found.or_else(|| self.added_id.get(word).copied())
     }
 
     /// 執行中新增一個詞（接在該讀音清單最後）。已存在就不動
@@ -324,6 +374,8 @@ mod tests {
         l.add(&rd("ㄏㄠˇ"), "你");
         l.add(&rd("ㄓㄨㄤˋ ㄊㄞˋ ㄌㄢˊ"), "狀態欄");
         assert_eq!(words(&l, "ㄋㄧˇ"), ["你", "擬", "妳"]);
+        // 這份詞典的詞沒依 UTF-8 排序：走排序索引
+        assert!(l.by_text.as_ref().is_some_and(|v| !v.is_empty()));
         assert_eq!(words(&l, "ㄏㄠˇ"), ["好", "你"]);
         assert!(l.has(&rd("ㄓㄨㄤˋ ㄊㄞˋ ㄌㄢˊ"), "狀態欄"));
         assert_eq!(l.max_span(), 3);
@@ -334,5 +386,17 @@ mod tests {
         assert_eq!(words(&l, "ㄋㄧˇ"), ["你", "擬"]);
         l.add(&rd("ㄋㄧˇ"), "妳");
         assert_eq!(l.word_count(), 6);
+    }
+
+    #[test]
+    fn add_reuses_id_of_sorted_base_word() {
+        // 詞依 UTF-8 排好（lexbin 的輸出）：不建 by_text，直接對編號二分
+        let mut l = lexicon(&[("ㄋㄧˇ", "你"), ("ㄅㄚ", "八"), ("ㄏㄠˇ", "好")], &[]);
+        l.add(&rd("ㄏㄠˋ"), "好");
+        l.add(&rd("ㄋㄧˇ"), "妳");
+        assert_eq!(l.word_count(), 4);
+        assert_eq!(words(&l, "ㄏㄠˋ"), ["好"]);
+        assert_eq!(words(&l, "ㄋㄧˇ"), ["你", "妳"]);
+        assert!(l.by_text.as_ref().is_some_and(Vec::is_empty));
     }
 }

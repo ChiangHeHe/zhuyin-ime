@@ -44,12 +44,13 @@ fn lm_token(t: &str) -> &str {
     }
 }
 
+/// 長句的格有幾萬條路徑，一條 32 位元組：詞（span 快取的候選、未知詞邊＝UNK）與前一詞（父路徑的 w2）
+/// 都推得出來，不另存（存了是 40 位元組，36 音節的句子多佔約 0.8MB）
 #[derive(Clone, Copy)]
 struct Path {
     score: f64,
     parent: u32,
-    word: u32,
-    w1: u32,
+    /// LM 看到的本詞（EN_CLASS／NUM_CLASS 取代原字）
     w2: u32,
     c1: char,
     c2: char,
@@ -57,6 +58,7 @@ struct Path {
     ci: u32,
     cand: u32,
 }
+const _: () = assert!(std::mem::size_of::<Path>() == 32);
 
 /// 依插入順序迭代的 狀態（前兩詞）→ 由高到低的路徑清單（JS Map 的語意）
 #[derive(Default)]
@@ -210,7 +212,7 @@ impl Words<'_> {
             self.lex.is_poly(id)
         } else {
             let s = self.name(id);
-            s.chars().count() == 1 && self.lex.poly_set.contains_key(s)
+            s.chars().count() == 1 && self.lex.poly_main(s).is_some()
         }
     }
 }
@@ -362,8 +364,6 @@ impl Decoder {
             lat.paths.push(Path {
                 score: 0.0,
                 parent: NONE,
-                word: empty,
-                w1: empty,
                 w2: empty,
                 c1: BOS,
                 c2: BOS,
@@ -445,15 +445,13 @@ impl Decoder {
                                 let np = Path {
                                     score: pp.score + wt + ct,
                                     parent: p,
-                                    word: unk,
-                                    w1: pp.w2,
                                     w2: unk,
                                     c1,
                                     c2,
                                     ci: ci as u32,
                                     cand: NONE,
                                 };
-                                let k = key(np.w1, unk);
+                                let k = key(pp.w2, unk);
                                 let li = *target.index.entry(k).or_insert_with(|| {
                                     target.lists.push((k, vec![]));
                                     target.lists.len() - 1
@@ -531,8 +529,6 @@ impl Decoder {
                             paths.push(Path {
                                 score,
                                 parent: p,
-                                word,
-                                w1: w2,
                                 w2: lw,
                                 c1,
                                 c2,
@@ -566,9 +562,11 @@ impl Decoder {
             .flat_map(|(_, l)| l.iter())
             .map(|&p| {
                 let pp = &paths[p as usize];
-                let eos_w = a * self
-                    .lm
-                    .word_log_prob(EOS, words.name(pp.w1), words.name(pp.w2));
+                let eos_w = a * self.lm.word_log_prob(
+                    EOS,
+                    words.name(paths[pp.parent as usize].w2),
+                    words.name(pp.w2),
+                );
                 let eos_c = if gamma == 0.0 {
                     0.0
                 } else {
@@ -590,18 +588,21 @@ impl Decoder {
                     let pp = &paths[cur as usize];
                     let (pos, len) = (pp.ci as usize / (ms + 1), pp.ci as usize % (ms + 1));
                     let mut reading = seq[pos..pos + len].to_vec();
+                    let mut word = unk;
                     if pp.cand != NONE {
                         let cs = span_cache[pp.ci as usize]
                             .as_ref()
                             .unwrap()
                             .as_ref()
                             .unwrap();
-                        if let Some((i, syl)) = &cs[pp.cand as usize].fix {
+                        let c = &cs[pp.cand as usize];
+                        word = c.word;
+                        if let Some((i, syl)) = &c.fix {
                             reading[*i] = syl.clone();
                         }
                     }
                     breakdown.push(WordBreakdown {
-                        word: words.name(pp.word).to_string(),
+                        word: words.name(word).to_string(),
                         reading,
                     });
                     cur = pp.parent;
@@ -656,7 +657,7 @@ impl Decoder {
         if poly {
             lp -= self.poly_penalty;
             // 次要讀音（將讀 ㄑㄧㄤ）再罰；在詞裡（將進酒）不罰
-            if self.lex.poly_set.get(name).is_some_and(|m| m != read) {
+            if self.lex.poly_main(name).is_some_and(|m| m != read) {
                 lp -= self.poly_minor_penalty;
             }
         }
@@ -675,7 +676,7 @@ impl Decoder {
             if name == UNK_WORD {
                 s += a * UNK_PENALTY;
             } else {
-                let poly = name.chars().count() == 1 && self.lex.poly_set.contains_key(name);
+                let poly = name.chars().count() == 1 && self.lex.poly_main(name).is_some();
                 s += a * self.word_lp(name, poly, &b.reading[0], &w1, &w2);
                 if gamma != 0.0 {
                     s += gamma * self.lm.char_sequence_log_prob(name, (c1, c2));
@@ -970,7 +971,7 @@ impl Decoder {
                         break;
                     }
                     let mut lp = self.lm.word_log_prob(&piece, &c1, &c2);
-                    if k - start == 1 && self.lex.poly_set.contains_key(&piece) {
+                    if k - start == 1 && self.lex.poly_main(&piece).is_some() {
                         lp -= self.poly_penalty;
                     }
                     s += lp;

@@ -238,8 +238,8 @@ npm workspaces monorepo。套件之間透過各自的 `dist/` 互相引用，所
 
 **`@zhuyin/lm` 縮小**（`shrink.ts`、`backoff.ts`）
 
-- 從 lm.tsv 算好 interpolated Kneser-Ney 機率與退回權重，加權差異剪枝到 12M 筆，8 位元碼本量化，存成 `lm.bo.bin`（大表 46MB）。
-- 表是最小完美雜湊（`hashtable.ts` `PerfectTable`），引擎用記憶體映射讀。
+- 從 lm.tsv 算好 interpolated Kneser-Ney 機率與退回權重，加權差異剪枝到 12M 筆，存成 `lm.bo.bin`（檔案 28.8MB）。
+- 表是最小完美雜湊，位元緊密存（`hashtable.ts` `PackedTable`：指紋詞二元 10、詞三元 14、字表 8 位元，4 位元機率碼、3 位元退回碼；見 [MEMORY.md](MEMORY.md) §12），引擎用記憶體映射讀。
 
 **`@zhuyin/data-pipeline`**
 
@@ -282,15 +282,17 @@ npm workspaces monorepo。套件之間透過各自的 `dist/` 互相引用，所
 
 ## 5. 系統占用
 
-2026-10-27 用 `debug-pime.ts zhuyin` 打 1500 句實測（PIME 協定，不含 TSF 本身；L3 開、學習關）：
+2026-12-22 用 `debug-pime.ts zhuyin` 打 1500 句實測（PIME 協定，不含 TSF 本身；L3 開、學習關）。延遲和 2026-10-27 那次不能直接比（那次 p95 1.81ms，同一份程式今天量 2.56ms，機器狀態不同）：
 
 | 項目 | 數字 |
 |---|---|
-| 後端工作集 | 68MB（峰值 72MB） |
-| 後端私有記憶體 | 14MB（模型是記憶體映射，算在工作集、不算私有） |
-| 每鍵延遲 | p50 0.13ms、p95 1.81ms、p99 2.89ms、max 39ms |
-| Enter 送出 | 0.31ms |
-| CPU | 0.36ms／鍵 |
+| 後端工作集 | 46MB（峰值 50MB） |
+| 後端私有記憶體 | 6MB（模型與詞典都是記憶體映射，算在工作集、不算私有） |
+| 每鍵延遲 | p50 0.15ms、p95 2.65ms、p99 4.01ms、max 60ms |
+| Enter 送出 | 1.10ms |
+| CPU | 0.56ms／鍵 |
+
+- 同一天同一台、換新模型與映射詞典之前：工作集 70MB、私有 15MB、p95 2.56ms（[MEMORY.md](MEMORY.md) §12）。
 
 - 增量解碼（`decode.rs` `Lattice`）：位置 q 的狀態只看 q 之前的音節，打下一個音節只補到達新位置的邊；改中間音節（退格、L3 展開不同）從共同前綴截斷再補；選字、學習開關、新的組字整格重來。Enter 的解碼只剩句尾項。
 - 改前（同一台、同一天，整句重解碼）：每鍵 p50 0.16、p95 11.91、p99 21.22、max 136ms，Enter 10.17ms，CPU 2.28ms／鍵。句準與錯句清單改前改後相同。

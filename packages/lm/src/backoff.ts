@@ -12,16 +12,18 @@
 import { createReadStream } from 'node:fs';
 import { open, readFile, rename } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { HashTable, PerfectTable, floatBits } from './hashtable.js';
+import { HashTable, PackedTable, PerfectTable, floatBits } from './hashtable.js';
 import type { LanguageModel, LmJson, NgramIndex } from './model.js';
+
+type Table = PerfectTable | PackedTable;
 
 interface Expert {
   /** 詞 → 欄 0：log P1(w)；欄 1：log α(w 當二元上下文) */
-  uni: PerfectTable;
+  uni: Table;
   /** "c2 w" → 欄 0：log P2(w|c2)；欄 1：log α("c2 w" 當三元上下文) */
-  bi: PerfectTable;
+  bi: Table;
   /** "c1 c2\tw" → log P3(w|c1 c2) */
-  tri: PerfectTable;
+  tri: Table;
   /** 詞彙外的詞的 log P1 */
   unseen: number;
 }
@@ -36,7 +38,7 @@ export class BackoffLM {
   /** 表裡的機率都是負的，查不到回 0；退回權重查不到也是 0（α=1，正是沒存的意思）。 */
   private static logProb(x: Expert, w: string, c1: string, c2: string): number {
     // 有存的三元，其上下文二元一定有存（buildBackoff 的 need）：上下文沒有就不查三元表，
-    // 省一次查表，也擋掉 16 位元指紋誤中拿到別筆三元機率
+    // 省一次查表，也擋掉指紋誤中拿到別筆三元機率
     let a = 0;
     if (x.bi.get2(c1, c2, 0)) {
       const p3 = x.tri.get3(c1, c2, w);
@@ -84,10 +86,34 @@ export class BackoffLM {
   }
 
   /**
-   * magic、u32 標頭長度、JSON 標頭，之後是 8 位元組對齊的原始陣列（表陣列＋每欄的碼本）。
-   * 載入時陣列直接 view 到檔案 buffer。
+   * 換成位元緊密的表（第 2 版格式）：二、三元表指紋 fp 位元（一個數，或詞二、詞三、字二、字三各一個）、
+   * 機率欄 prob 位元、二元表退回欄 backoff 位元
+   * （最佳 k-means 碼本）；一元表兩欄 uni 位元（均勻碼本），指紋不減（表小，
+   * 誤中會讓 knowsWord 把執行中加的使用者詞當成認得的詞）。沒給的不減位元（全沒給時與原表逐位元相同）。
+   */
+  pack(o: Partial<PackOptions> = {}): BackoffLM {
+    // fp 給四個數時依序是詞二、詞三、字二、字三
+    const fp = (i: number): number | undefined => (typeof o.fp === 'number' ? o.fp : o.fp?.[i]);
+    const expert = (x: Expert, e: number): Expert => ({
+      unseen: x.unseen,
+      uni: PackedTable.from(x.uni, undefined, [o.uni, o.uni], true),
+      bi: PackedTable.from(x.bi, fp(2 * e), [o.prob, o.backoff]),
+      tri: PackedTable.from(x.tri, fp(2 * e + 1), [o.prob]),
+    });
+    return new BackoffLM(expert(this.word, 0), expert(this.char, 1), this.meta);
+  }
+
+  /**
+   * 第 2 版：magic、u32 標頭長度、JSON 標頭，之後是 8 位元組對齊的陣列（每表的位移值、紀錄，每欄的碼本）。
+   * 還不是緊密格式的表先無損轉換（pack()）。
    */
   async save(file: string): Promise<void> {
+    if (
+      ![this.word, this.char].every((x) =>
+        [x.uni, x.bi, x.tri].every((t) => t instanceof PackedTable),
+      )
+    )
+      return this.pack().save(file);
     const blobs: Uint8Array[] = [];
     let off = 0;
     const put = (a: ArrayBufferView): Blob => {
@@ -99,19 +125,22 @@ export class BackoffLM {
       off += pad;
       return [at, a.byteLength];
     };
-    const table = (t: PerfectTable): BinTable => {
-      const d = t.dump();
+    const table = (x: Table): BinTable2 => {
+      const t = x as PackedTable;
       return {
-        ncols: t.ncols,
-        bits: d.bits,
-        seed: d.seed,
-        size: d.size,
-        arrays: d.arrays.map(put),
+        size: t.size,
+        seed: t.seed,
+        nb: t.nb,
+        ns: t.ns,
+        pilotBits: t.pilotBits,
+        pilots: put(t.pilots),
+        fpBits: t.fpBits,
+        colBits: t.colBits,
+        recs: put(t.recs),
         luts: t.luts.map(put),
-        ...(d.arrays[1] instanceof Uint32Array ? { fpBits: 32 as const } : {}),
       };
     };
-    const expert = (x: Expert): BinExpert => ({
+    const expert = (x: Expert): BinExpert<BinTable2> => ({
       unseen: x.unseen,
       uni: table(x.uni),
       bi: table(x.bi),
@@ -121,11 +150,11 @@ export class BackoffLM {
       JSON.stringify({ meta: this.meta, word: expert(this.word), char: expert(this.char) }),
       'utf8',
     );
-    const start = Math.ceil((MAGIC.length + 4 + header.length) / 8) * 8;
+    const start = Math.ceil((MAGIC2.length + 4 + header.length) / 8) * 8;
     const head = Buffer.alloc(start);
-    head.write(MAGIC, 0, 'latin1');
-    head.writeUInt32LE(header.length, MAGIC.length);
-    header.copy(head, MAGIC.length + 4);
+    head.write(MAGIC2, 0, 'latin1');
+    head.writeUInt32LE(header.length, MAGIC2.length);
+    header.copy(head, MAGIC2.length + 4);
     // 先寫暫存檔再改名：中斷時不留下截斷的模型
     const tmp = `${file}.tmp`;
     const fh = await open(tmp, 'w');
@@ -142,20 +171,38 @@ export class BackoffLM {
     let buf: Uint8Array = await readFile(file);
     if (buf.byteOffset % 8) buf = new Uint8Array(buf);
     const nb = Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
-    if (nb.toString('latin1', 0, MAGIC.length) !== MAGIC) throw new Error(`${file} 不是退回式模型`);
+    const magic = nb.toString('latin1', 0, MAGIC.length);
+    if (magic !== MAGIC && magic !== MAGIC2) throw new Error(`${file} 不是退回式模型`);
     const hlen = nb.readUInt32LE(MAGIC.length);
     const h0 = MAGIC.length + 4;
     const h = JSON.parse(nb.toString('utf8', h0, h0 + hlen)) as {
       meta: LmJson['meta'];
-      word: BinExpert;
-      char: BinExpert;
+      word: BinExpert<BinTable & BinTable2>;
+      char: BinExpert<BinTable & BinTable2>;
     };
     const base = buf.byteOffset + Math.ceil((h0 + hlen) / 8) * 8;
     const view = <T>(
       C: { new (b: ArrayBuffer, o: number, n: number): T; BYTES_PER_ELEMENT: number },
       [o, n]: Blob,
     ): T => new C(buf.buffer as ArrayBuffer, base + o, n / C.BYTES_PER_ELEMENT);
-    const table = (t: BinTable): PerfectTable => {
+    const bytes = ([o, n]: Blob): Uint8Array => new Uint8Array(buf.buffer, base + o, n);
+    const table = (t: BinTable & BinTable2): Table => {
+      if (magic === MAGIC2) {
+        const luts = t.luts.map((a) => view(Float64Array, a));
+        return new PackedTable(
+          t.colBits.length,
+          t.size,
+          t.seed,
+          t.nb,
+          t.ns,
+          t.pilotBits,
+          bytes(t.pilots),
+          t.fpBits,
+          t.colBits,
+          bytes(t.recs),
+          luts,
+        );
+      }
       const [pilots, fp, ...cols] = t.arrays;
       return PerfectTable.restore(
         t.ncols,
@@ -170,7 +217,7 @@ export class BackoffLM {
         t.luts.map((a) => view(Float64Array, a)),
       );
     };
-    const expert = (x: BinExpert): Expert => ({
+    const expert = (x: BinExpert<BinTable & BinTable2>): Expert => ({
       unseen: x.unseen,
       uni: table(x.uni),
       bi: table(x.bi),
@@ -180,8 +227,28 @@ export class BackoffLM {
   }
 }
 
+/** 第 1 版（PerfectTable 原樣，只剩讀）與第 2 版（PackedTable） */
 const MAGIC = 'ZYLMBO01';
+const MAGIC2 = 'ZYLMBO02';
 type Blob = [offset: number, bytes: number];
+export interface PackOptions {
+  fp: number | [number, number, number, number];
+  prob: number;
+  backoff: number;
+  uni: number;
+}
+interface BinTable2 {
+  size: number;
+  seed: number;
+  nb: number;
+  ns: number;
+  pilotBits: number;
+  pilots: Blob;
+  fpBits: number;
+  colBits: number[];
+  recs: Blob;
+  luts: Blob[];
+}
 interface BinTable {
   ncols: number;
   bits: 8 | 16;
@@ -192,11 +259,11 @@ interface BinTable {
   /** 省略 = 16 */
   fpBits?: 32;
 }
-interface BinExpert {
+interface BinExpert<T> {
   unseen: number;
-  uni: BinTable;
-  bi: BinTable;
-  tri: BinTable;
+  uni: T;
+  bi: T;
+  tri: T;
 }
 
 // ---------------------------------------------------------------- 建置（打包時）

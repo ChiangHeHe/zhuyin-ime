@@ -91,7 +91,7 @@ Setup.exe 做的事：
 ## 會改到什麼
 
 - `C:\Program Files (x86)\PIME\backends.json` 多一筆 `zhuyin` 後端（先備份成 `backends.json.bak`）。
-- `C:\Program Files (x86)\PIME\zhuyin\`：執行檔、模型與授權聲明，約 60MB。更新時上一版留在 `zhuyin.prev\`（給 `-Rollback` 用）；`-Rollback` 前的版本留在 `zhuyin.next\`。
+- `C:\Program Files (x86)\PIME\zhuyin\`：執行檔、模型與授權聲明，約 37MB。更新時上一版留在 `zhuyin.prev\`（給 `-Rollback` 用）；`-Rollback` 前的版本留在 `zhuyin.next\`。
 - 第一次安裝時註冊 PIME 的 `PIMETextService.dll`（x64、x86 各一次）。更新時發現沒註冊（例如上次註冊失敗）也會補註冊。
 - 你的鍵盤清單：`install.cmd` 第二次執行時加入、`uninstall.cmd` 拿掉（見「只留『注音 (zhuyin-native)』」「移除」）。
 - 學習資料存在 `%APPDATA%\PIME\zhuyin\adapter.json`。從空的開始，不會沿用網頁測試台的 `data\user\adapter.json`。
@@ -147,7 +147,7 @@ Setup.exe 做的事：
 2. 系統管理員 PowerShell 再跑一次第 3 步的安裝指令。
 3. 看輸出的說明決定要不要登出（PIME v2.0.0-beta2 以上、沒關 `hotUpdate` 時不用）。
 
-- 腳本**不停 PIME**。執行中的後端鎖著 `zhuyin-native.exe` 和映射中的 `lm.bo.bin`，不能覆寫，但可以改名。每個檔案都這樣放：
+- 腳本**不停 PIME**。執行中的後端鎖著 `zhuyin-native.exe` 和映射中的 `lm.bo.bin`、`lexicon.bin`，不能覆寫，但可以改名。每個檔案都這樣放：
   1. 先複製成 `*.new`。
   2. 舊檔改名成 `*.old-<時間>`。
   3. 把 `*.new` 改名過去。這一步失敗就把舊檔改回來，所以不會有「沒有執行檔」的時候。
@@ -253,7 +253,7 @@ powershell -ExecutionPolicy Bypass -File C:\Users\q2927\Desktop\vscode\type\nati
 ## 記憶體
 
 - 沒在打字時：私有約 2MB。
-- 打字中：私有約 13MB，工作集約 65MB。工作集大多是模型的檔案映射頁，Windows 可以隨時收回。
+- 打字中：私有約 6MB，工作集約 46MB。工作集大多是模型與詞典的檔案映射頁，Windows 可以隨時收回。
 - 閒置 5 分鐘、或切到別的輸入法，就卸載模型。下次打字第一鍵多約 15ms。
 
 ## 設定
