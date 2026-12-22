@@ -2,26 +2,26 @@
 //! 執行中新增的詞（使用者造詞、挖詞）放在疊加層，語意同 LexiconIndex.add：接在該讀音清單最後。
 use crate::lm::Mapping;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub struct Lexicon {
     syl_id: HashMap<String, u16>,
     /// 所有詞以換行串在一起；第 i 個詞是 text[start(i)..start(i+1)-1]。
-    /// text、rd、rd_off、wl、w_off 與 poly_set 的字串直接指進 lexicon.bin 的映射（不算私有記憶體，約 6MB）；
-    /// 'static 是假的，只在 _map 活著時有效，不能拿出 Lexicon 外（同 lm.rs Table）
+    /// text、rd、rd_off、wl、w_off、poly_set 的字串，以及第 3 版的 wbase、wdelta、slots 直接指進 lexicon.bin 的映射
+    /// （不算私有記憶體，約 7.5MB）；'static 是假的，只在 _map 活著時有效，不能拿出 Lexicon 外（同 lm.rs Table）
     text: &'static str,
-    /// 詞的起點（詞數＋1 個，最後一個是結尾）＝wbase[i / 64] + wdelta[i]：
-    /// 一塊 64 個詞跨不到 64KB，u16 就夠（一詞一個 u32 要 1MB）
-    wbase: Vec<u32>,
-    wdelta: Vec<u16>,
+    /// 詞的起點（詞數＋1 個，最後一個是結尾＋1）＝wbase[i / 64] + wdelta[i]：
+    /// 一塊 64 個詞跨不到 64KB，u16 就夠（一詞一個 u32 要 1MB）。第 2 版的檔載入時建（Owned）
+    wbase: Cow<'static, [u32]>,
+    wdelta: Cow<'static, [u16]>,
     rd: &'static [u16],
     rd_off: &'static [u32],
     wl: &'static [u32],
     w_off: &'static [u32],
     /// 讀音 → 鍵編號的開放定址表，負載約 0.8：槽＝鍵編號＋1（kmask 內的低位）｜雜湊的其餘高位，0＝空。
-    /// 先比雜湊高位，查不到的讀音（L3 每句幾千次）幾乎不用去讀 rd；
-    /// TS 取 ≥ n/0.6 的 2 的冪，現在的詞典只用到 0.4、佔 2MB
-    slots: Vec<u32>,
+    /// 先比雜湊高位，查不到的讀音（L3 每句幾千次）幾乎不用去讀 rd。TS 寫檔時建（同一種表），第 2 版的檔載入時建
+    slots: Cow<'static, [u32]>,
     kmask: u32,
     /// 第 i 個詞是不是破音單字（有多個讀音的單字）
     pub poly: Vec<bool>,
@@ -49,13 +49,60 @@ fn hash_ids(ids: &[u16]) -> u32 {
     h ^ (h >> 15)
 }
 
+/// 槽裡鍵編號＋1 佔的低位（n＝鍵數）
+fn key_mask(n: usize) -> u32 {
+    u32::MAX
+        .checked_shr((n as u32).leading_zeros())
+        .unwrap_or(0)
+}
+
+/// 讀音雜湊表（第 2 版的檔載入時建；第 3 版 TS LexiconIndex 建好存在檔裡）。查到的鍵與表的大小、排法無關
+pub(crate) fn build_slots(rd: &[u16], rd_off: &[u32]) -> Vec<u32> {
+    let n = rd_off.len() - 1;
+    let cap = n + n / 4 + 1;
+    let kmask = key_mask(n);
+    let mut slots = vec![0u32; cap];
+    for k in 0..n {
+        let h = hash_ids(&rd[rd_off[k] as usize..rd_off[k + 1] as usize]);
+        let mut i = h as usize % cap;
+        while slots[i] != 0 {
+            i = if i + 1 == cap { 0 } else { i + 1 };
+        }
+        slots[i] = (h & !kmask) | (k as u32 + 1);
+    }
+    slots
+}
+
+/// 詞的起點 (wbase, wdelta)（第 2 版的檔載入時建；第 3 版存在檔裡）
+pub(crate) fn word_starts(text: &str) -> (Vec<u32>, Vec<u16>) {
+    let (mut wbase, mut wdelta) = (vec![], vec![]);
+    let mut add_start = |o: usize| {
+        if wdelta.len() % 64 == 0 {
+            wbase.push(o as u32);
+        }
+        let d = o - *wbase.last().unwrap() as usize;
+        wdelta.push(u16::try_from(d).expect("lexicon.bin：64 個詞超過 64KB"));
+    };
+    add_start(0);
+    if !text.is_empty() {
+        for (i, _) in text.match_indices('\n') {
+            add_start(i + 1);
+        }
+        add_start(text.len() + 1);
+    }
+    (wbase, wdelta)
+}
+
 impl Lexicon {
     pub fn load(path: &str) -> Result<Lexicon, String> {
         let (map, len) = Mapping::open(path)?;
         let buf: &'static [u8] = unsafe { std::slice::from_raw_parts(map.0, len) };
-        if &buf[..8] != b"ZYLEX002" {
-            return Err(format!("{path} 不是詞典索引格式"));
-        }
+        // 第 3 版多存 slots、wbase、wdelta 三段（lexbin.ts）；第 2 版照樣讀，載入時建
+        let v3 = match &buf[..8] {
+            b"ZYLEX003" => true,
+            b"ZYLEX002" => false,
+            _ => return Err(format!("{path} 不是詞典索引格式")),
+        };
         let hlen = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
         let layout: Value =
             serde_json::from_slice(&buf[12..12 + hlen]).map_err(|e| e.to_string())?;
@@ -90,38 +137,31 @@ impl Lexicon {
             .collect();
         // 直接沿用 words 段（換行分隔），不逐詞複製
         let text = std::str::from_utf8(seg("words")).unwrap();
-        let (mut wbase, mut wdelta) = (vec![], vec![]);
-        let mut add_start = |o: usize| {
-            if wdelta.len() % 64 == 0 {
-                wbase.push(o as u32);
-            }
-            let d = o - *wbase.last().unwrap() as usize;
-            wdelta.push(u16::try_from(d).expect("lexicon.bin：64 個詞超過 64KB"));
-        };
-        add_start(0);
-        if !text.is_empty() {
-            for (i, _) in text.match_indices('\n') {
-                add_start(i + 1);
-            }
-            add_start(text.len() + 1);
-        }
         let rd: &[u16] = cast(seg("rd"));
         let rd_off: &[u32] = cast(seg("rdOff"));
-        // 查到的鍵與表的大小、排法無關
         let n = rd_off.len() - 1;
-        let cap = n + n / 4 + 1;
-        let kmask = u32::MAX
-            .checked_shr((n as u32).leading_zeros())
-            .unwrap_or(0);
-        let mut slots = vec![0u32; cap];
-        for k in 0..n {
-            let h = hash_ids(&rd[rd_off[k] as usize..rd_off[k + 1] as usize]);
-            let mut i = h as usize % cap;
-            while slots[i] != 0 {
-                i = if i + 1 == cap { 0 } else { i + 1 };
+        let (wbase, wdelta, slots) = if v3 {
+            let (b, d, s): (&[u32], &[u16], &[u32]) =
+                (cast(seg("wbase")), cast(seg("wdelta")), cast(seg("slots")));
+            // 表太小 find_key 會繞不出來；詞起點對不上 text 會切出亂碼
+            let end = if text.is_empty() { 0 } else { text.len() + 1 };
+            if s.len() != n + n / 4 + 1
+                || b.len() != d.len().div_ceil(64)
+                || d.last()
+                    .map(|&x| b[(d.len() - 1) / 64] as usize + x as usize)
+                    != Some(end)
+            {
+                return Err(format!("{path}：詞典索引的表和內容對不上"));
             }
-            slots[i] = (h & !kmask) | (k as u32 + 1);
-        }
+            (Cow::Borrowed(b), Cow::Borrowed(d), Cow::Borrowed(s))
+        } else {
+            let (b, d) = word_starts(text);
+            (
+                Cow::Owned(b),
+                Cow::Owned(d),
+                Cow::Owned(build_slots(rd, rd_off)),
+            )
+        };
         let mut lex = Lexicon {
             syl_id,
             text,
@@ -132,7 +172,7 @@ impl Lexicon {
             wl: cast(seg("wl")),
             w_off: cast(seg("wOff")),
             slots,
-            kmask,
+            kmask: key_mask(n),
             poly: vec![],
             poly_set,
             added: vec![],
@@ -386,6 +426,27 @@ mod tests {
         assert_eq!(words(&l, "ㄋㄧˇ"), ["你", "擬"]);
         l.add(&rd("ㄋㄧˇ"), "妳");
         assert_eq!(l.word_count(), 6);
+    }
+
+    #[test]
+    fn v2_file_builds_tables_on_load() {
+        let e = [
+            ("ㄋㄧˇ", "你"),
+            ("ㄋㄧˇ", "擬"),
+            ("ㄏㄠˇ", "好"),
+            ("ㄋㄧˇ ㄏㄠˇ", "你好"),
+        ];
+        let v2 = crate::testutil::lexicon_file(&e, &[], false);
+        let v2 = super::Lexicon::load(v2.to_str().unwrap()).unwrap();
+        let v3 = lexicon(&e, &[]);
+        use std::borrow::Cow::{Borrowed, Owned};
+        assert!(matches!((&v2.slots, &v3.slots), (Owned(_), Borrowed(_))));
+        assert_eq!(
+            (&v2.slots, &v2.wbase, &v2.wdelta),
+            (&v3.slots, &v3.wbase, &v3.wdelta)
+        );
+        // 空詞典也讀得了
+        assert_eq!(lexicon(&[], &[]).word_count(), 0);
     }
 
     #[test]

@@ -3,10 +3,13 @@
 //! phrases 的順序（＝加詞順序）也一樣。上限與整理（compact）照 TS 的 X2_LIMITS；刪除用 shift_remove，
 //! 保持其他項目的順序。
 //! 不用 serde_json::Value 存：每筆 {count, lastAt} 要約 350 bytes，1.9MB 的學習檔佔 35MB。
+//! 讀檔也不先整份解析成 Value（from_json_at 的 Top／Each 逐筆讀）。
 //! 讀檔時不認得的欄位會丟掉（TS 會留著）；TS 自己寫的檔沒有這種欄位。
 use indexmap::IndexMap;
+use serde_core::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::OnceLock;
 
 /// 非台灣繁體字（packages/data-pipeline/scripts/build-nontrad.ts 產生，與 core/src/nontrad.ts 同一份）
@@ -142,12 +145,93 @@ fn rec(v: &Value) -> Option<Rec> {
     })
 }
 
-fn recs(v: Option<&Value>) -> IndexMap<String, Rec> {
-    v.and_then(Value::as_object)
+fn recs(v: &Value) -> IndexMap<String, Rec> {
+    v.as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, r)| Some((k.clone(), rec(r)?)))
         .collect()
+}
+
+/// 逐筆讀 JSON 物件（f(鍵, 值)）或陣列（f("", 值)）：每筆的值讀成小的 Value 交給 f，用完就丟。
+/// 不先把整份 adapter.json 讀成一棵 Value：151KB 的檔要暫時多配約 3MB，跟著檔案長
+struct Each<F>(F);
+
+impl<'de, F: FnMut(String, Value)> Visitor<'de> for Each<F> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("物件或陣列")
+    }
+    fn visit_map<A: MapAccess<'de>>(mut self, mut m: A) -> Result<(), A::Error> {
+        while let Some((k, v)) = m.next_entry()? {
+            (self.0)(k, v);
+        }
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut s: A) -> Result<(), A::Error> {
+        while let Some(v) = s.next_element()? {
+            (self.0)(String::new(), v);
+        }
+        Ok(())
+    }
+}
+
+impl<'de, F: FnMut(String, Value)> DeserializeSeed<'de> for Each<F> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+/// adapter.json 的最上層：bySeq、global、phrases 逐筆讀進 UserAdapter，其他欄位跳過。
+/// 最上層或這三欄不是物件／陣列就是讀不懂（pime.rs 這次不學習、不寫檔）
+struct Top<'a>(&'a mut UserAdapter);
+
+impl<'de> Visitor<'de> for Top<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("學習資料（JSON 物件）")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        let a = self.0;
+        while let Some(k) = m.next_key::<String>()? {
+            match k.as_str() {
+                "bySeq" => m.next_value_seed(Each(|k, v| {
+                    a.by_seq.insert(k, recs(&v));
+                }))?,
+                "global" => m.next_value_seed(Each(|k, v| {
+                    if let Some(r) = rec(&v) {
+                        a.global.insert(k, r);
+                    }
+                }))?,
+                "phrases" => m.next_value_seed(Each(|_, p: Value| {
+                    // 壞詞條跳過（TS 同）
+                    let Some(word) = p["word"].as_str() else {
+                        return;
+                    };
+                    a.phrases.insert(
+                        word.into(),
+                        Phrase {
+                            readings: p["readings"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(strings)
+                                .collect(),
+                            provenance: strings(&p["provenance"]),
+                            manual: p["manual"].as_bool(),
+                            freq: p["freq"].as_f64(),
+                            last_at: p["lastAt"].as_f64(),
+                        },
+                    );
+                }))?,
+                _ => {
+                    m.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 現在時間比學習檔最後一筆晚超過這麼多（365 天），載入時不整理
@@ -466,43 +550,11 @@ impl UserAdapter {
 
     /// 讀回 to_json 的資料並整理一次（at＝現在，決定衰減）
     pub fn from_json_at(s: &str, at: f64) -> Result<Self, String> {
-        let v: Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
         let mut a = UserAdapter::new();
-        a.by_seq = v
-            .get("bySeq")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .map(|(k, m)| (k.clone(), recs(Some(m))))
-            .collect();
-        a.global = recs(v.get("global"));
-        for p in v
-            .get("phrases")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // 壞詞條跳過（TS 同）
-            let Some(word) = p["word"].as_str() else {
-                continue;
-            };
-            a.phrases.insert(
-                word.into(),
-                Phrase {
-                    readings: p["readings"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(strings)
-                        .collect(),
-                    provenance: strings(&p["provenance"]),
-                    manual: p["manual"].as_bool(),
-                    freq: p["freq"].as_f64(),
-                    last_at: p["lastAt"].as_f64(),
-                },
-            );
-        }
-        drop(v);
+        let mut de = serde_json::Deserializer::from_str(s);
+        de.deserialize_map(Top(&mut a))
+            .and_then(|()| de.end())
+            .map_err(|e| e.to_string())?;
         a.now = at;
         let latest = a
             .global
@@ -677,6 +729,16 @@ mod tests {
         );
         assert_eq!(UserAdapter::from_json_at(&s, T0).unwrap().to_json(), s);
         assert!(UserAdapter::from_json_at("{", T0).is_err());
+    }
+
+    #[test]
+    fn from_json_skips_bad_records() {
+        let s = r#"{"bySeq":{"ㄕˋ":{"是":{"count":null,"lastAt":1},"事":{"count":1,"lastAt":1700000000000}}},"global":{"是":"壞"},"phrases":[5,{"word":3},{"word":"狀態","readings":[["ㄓㄨㄤˋ","ㄊㄞˋ"]],"provenance":["user"],"manual":true}],"x":[{}]}"#;
+        assert_eq!(
+            UserAdapter::from_json_at(s, T0).unwrap().stats(),
+            (1, 0, 1, 0)
+        );
+        assert!(UserAdapter::from_json_at("[]", T0).is_err());
     }
 
     #[test]

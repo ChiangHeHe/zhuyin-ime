@@ -123,7 +123,7 @@ L3 的更正要靠上下文才會發生。以鄰鍵那一句為例，逐音節�
 
 ### 3.1 引擎（`native/`）
 
-Rust，相依只有 `indexmap`、`serde_json`。其他檔案：`lexicon.rs`（唯讀 `lexicon.bin`＋執行中加詞的疊加層）、`lm.rs`（記憶體映射讀 `lm.bo.bin`）、`usage.rs`（使用紀錄統計）、`learned_web.rs`（總控台）、`nontrad.txt`（非台灣繁體字表：學習資料裡含這些字的詞不加進解碼器）。`cargo build --release` 產生 `native/target/release/zhuyin-native.exe`，指令見 `native/src/main.rs` 檔頭。
+Rust，相依只有 `indexmap`、`serde_json`、`serde_core`（`serde_json` 本來就依賴它；`x2.rs` 逐筆讀 `adapter.json` 用它的 trait）。其他檔案：`lexicon.rs`（唯讀 `lexicon.bin`＋執行中加詞的疊加層）、`lm.rs`（記憶體映射讀 `lm.bo.bin`）、`usage.rs`（使用紀錄統計）、`learned_web.rs`（總控台）、`nontrad.txt`（非台灣繁體字表：學習資料裡含這些字的詞不加進解碼器）。`cargo build --release` 產生 `native/target/release/zhuyin-native.exe`，指令見 `native/src/main.rs` 檔頭。
 
 **L1 鍵盤映射**（`keymap.rs`）
 
@@ -287,12 +287,13 @@ npm workspaces monorepo。套件之間透過各自的 `dist/` 互相引用，所
 | 項目 | 數字 |
 |---|---|
 | 後端工作集 | 46MB（峰值 50MB） |
-| 後端私有記憶體 | 6MB（模型與詞典都是記憶體映射，算在工作集、不算私有） |
+| 後端私有記憶體 | 打完 4.8MB、開打前 3.1MB（模型與詞典都是記憶體映射，算在工作集、不算私有；詞典第 3 版之後另外量的） |
 | 每鍵延遲 | p50 0.15ms、p95 2.65ms、p99 4.01ms、max 60ms |
 | Enter 送出 | 1.10ms |
 | CPU | 0.56ms／鍵 |
 
 - 同一天同一台、換新模型與映射詞典之前：工作集 70MB、私有 15MB、p95 2.56ms（[MEMORY.md](MEMORY.md) §12）。
+- 詞典第 3 版（讀音雜湊表與詞起點存在檔裡）之前私有 4.6 → 6.4MB（開打前 → 打完），工作集相同（[MEMORY.md](MEMORY.md) §12）。
 
 - 增量解碼（`decode.rs` `Lattice`）：位置 q 的狀態只看 q 之前的音節，打下一個音節只補到達新位置的邊；改中間音節（退格、L3 展開不同）從共同前綴截斷再補；選字、學習開關、新的組字整格重來。Enter 的解碼只剩句尾項。
 - 改前（同一台、同一天，整句重解碼）：每鍵 p50 0.16、p95 11.91、p99 21.22、max 136ms，Enter 10.17ms，CPU 2.28ms／鍵。句準與錯句清單改前改後相同。
