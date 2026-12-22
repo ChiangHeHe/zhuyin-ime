@@ -11,7 +11,7 @@
 | PIME 版本 | Setup 內附 PIME v2.0.0-beta3（v1.0.0 起）。v2.0.0-beta（10-04）的 DLL 在 RPC 失敗時讓宿主程式當掉，beta2 起修掉 | [CHANGELOG.md](../CHANGELOG.md) v1.0.0、[MS-CANDIDATES.md](MS-CANDIDATES.md) §5.4 |
 | 後端 | `zhuyin-native.exe pime`，Rust 執行檔直接講 stdin/stdout 協定 | §2 |
 | 生命週期 | 第一個組字鍵才載入引擎；閒置 `idleSecs`（預設 300 秒）或最後一個 client 停用就卸載 | §3 |
-| 記憶體 | 打字中私有 15MB、工作集 69MB（2026-10-24，1500 句）；卸載後私有約 2MB、工作集 0.3MB（2026-10-17） | [PROJECT.md](PROJECT.md) §5、§3 |
+| 記憶體 | 打字中私有約 5MB、工作集約 43MB（2026-12-22，1500 句；模型與詞典都是記憶體映射，2026-10-24 是 15／69MB）；卸載後私有約 2MB、工作集 0.3MB（2026-10-17） | [PROJECT.md](PROJECT.md) §5、§3、[MEMORY.md](MEMORY.md) §12、§13 |
 | 延遲 | 每鍵 p50 0.22ms、p95 20.65ms、p99 41.72ms；Enter 17.48ms（2026-10-24）；卸載後第一鍵含載入約 15ms | [PROJECT.md](PROJECT.md) §5、§3 |
 | 學習檔存檔 | Enter 只標記有改動，停手 30 秒、卸載或結束時才寫 | [MEMORY.md](MEMORY.md)「X2 學習資料的成長」 |
 | 安裝 | `install.ps1` 改名取代、不停 PIME、不動其他後端；「只留本專案」由 `run.ps1` 改使用者的鍵盤清單 | §4、[PIME-INSTALL.md](PIME-INSTALL.md) |
@@ -150,7 +150,7 @@ PIME 三欄的量法相同：直接驅動後端，不含 TSF 開銷。
   - 模型頁是檔案映射：不算私有、可以和其他行程共用，閒置時 Windows 可以直接丟掉（不必寫進分頁檔）。
   - 卸載時解除映射，工作集立刻歸零。
   - 準確率、速度不變：`zhuyin-native eval` 761／1000、397／500，每句 11.3ms（原本 11.9ms）。
-- 詞典（約 8MB）是解析後的陣列，仍算私有；卸載時一起釋放。
+- 詞典（約 8MB）是解析後的陣列，仍算私有；卸載時一起釋放。（2026-12-22 起詞典也是記憶體映射，第 3 版連讀音雜湊表與詞起點都存在檔裡，[MEMORY.md](MEMORY.md) §12。）
 
 ### 實測（`debug-pime-idle.ts`，L3 開、不學習、`ZHUYIN_IDLE_SECS=2`）
 
@@ -242,7 +242,7 @@ PIME 三欄的量法相同：直接驅動後端，不含 TSF 開銷。
 C:\Program Files (x86)\PIME\
   backends.json        多一筆 {"name":"zhuyin","command":"zhuyin\\zhuyin-native.exe","workingDir":"zhuyin","params":"pime"}
   zhuyin\zhuyin-native.exe
-  zhuyin\data\models\lm.bo.bin            51.5MB
+  zhuyin\data\models\lm.bo.bin            25.6MB（第 3 版）
   zhuyin\data\processed\lexicon.bin
   zhuyin\data\processed\syllables.json
   zhuyin\input_methods\zhuyin\ime.json、icon.ico、zh.ico、en.ico

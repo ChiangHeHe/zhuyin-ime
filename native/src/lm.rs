@@ -322,26 +322,28 @@ impl BackoffLm {
             Some(b"ZYLMBO01") => 1,
             _ => return Err(format!("{path} 不是退回式模型")),
         };
-        let hlen = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        let h: Value = serde_json::from_slice(&buf[12..12 + hlen]).map_err(|e| e.to_string())?;
-        let base = (12 + hlen).div_ceil(8) * 8;
         let bad = || format!("{path}：表的長度或位元數不合");
-        // 陣列 → (檔內起點, 位元組數)
+        let hlen = u32::from_le_bytes(buf.get(8..12).ok_or_else(bad)?.try_into().unwrap()) as usize;
+        let head = buf.get(12..12 + hlen).ok_or_else(bad)?;
+        let h: Value = serde_json::from_slice(head).map_err(|e| e.to_string())?;
+        let base = (12 + hlen).div_ceil(8) * 8;
+        // 陣列 → (檔內起點, 位元組數)；用 checked 加法：release 不檢查溢位，繞回來會讓碼本切片超出映射
         let blob = |b: &Value| -> Result<(usize, usize), String> {
-            let o = base + b[0].as_u64().ok_or_else(bad)? as usize;
+            let o = base.checked_add(b[0].as_u64().ok_or_else(bad)? as usize);
             let n = b[1].as_u64().ok_or_else(bad)? as usize;
-            if o + n > len {
-                return Err(bad());
+            match o {
+                Some(o) if o.checked_add(n).is_some_and(|e| e <= len) => Ok((o, n)),
+                _ => Err(bad()),
             }
-            Ok((o, n))
         };
         // count 筆、每筆 stride 位元（從 off 起 n 位元）：要裝得進陣列，讀最後一筆的 8 位元組不能超過檔尾
         let field = |b: &Value, count: usize, stride: usize, off: usize, n: u32| {
             let (o, bytes) = blob(b)?;
             let last = count.max(1) - 1;
-            let end = last * stride + off + n as usize;
-            if n > 57 || end > bytes * 8 || o + (last * stride + off) / 8 + 8 > len {
-                return Err(bad());
+            let start = last.checked_mul(stride).and_then(|x| x.checked_add(off));
+            match start.and_then(|s| Some((s, s.checked_add(n as usize)?))) {
+                Some((s, e)) if n <= 57 && e <= bytes * 8 && o + s / 8 + 8 <= len => {}
+                _ => return Err(bad()),
             }
             Ok(Field {
                 bits: Bits(&buf[o..]),
@@ -353,7 +355,9 @@ impl BackoffLm {
         let lut = |b: &Value| -> Result<&'static [f64], String> {
             let (o, n) = blob(b)?;
             let p = buf[o..].as_ptr();
-            assert_eq!(p as usize % 8, 0);
+            if !(p as usize).is_multiple_of(8) {
+                return Err(bad());
+            }
             Ok(unsafe { std::slice::from_raw_parts(p as *const f64, n / 8) })
         };
         let num = |t: &Value, k: &str| t[k].as_u64().ok_or_else(bad).map(|x| x as usize);
@@ -371,19 +375,29 @@ impl BackoffLm {
                 })
                 .collect()
         };
-        let table = |t: &Value| -> Result<Table, String> {
+        // need：查詢會用到的欄數（一元、二元表查第 1 欄的退回權重）
+        let table = |t: &Value, need: usize| -> Result<Table, String> {
             let luts = t["luts"].as_array().ok_or_else(bad)?;
             let luts: Vec<&'static [f64]> = luts.iter().map(lut).collect::<Result<_, _>>()?;
+            if luts.len() < need {
+                return Err(bad());
+            }
             let seed = num(t, "seed")? as u32;
             if ver == 3 {
                 let (seg, scl, fb) = (num(t, "segLen")?, num(t, "scl")?, num(t, "fpBits")?);
                 let cb = col_bits(t)?;
                 let rb = fb + cb.iter().sum::<usize>();
-                // 段長是 2 的冪、scl 是段長的倍數：四格都落在 scl + 3·seg 格內
-                if !seg.is_power_of_two() || scl == 0 || scl % seg != 0 || !(1..=32).contains(&fb) {
+                // 段長是 2 的冪（建表時最多 2^16）、scl 是段長的倍數：四格都落在 scl + 3·seg 格內
+                if !seg.is_power_of_two()
+                    || seg > 1 << 16
+                    || scl == 0
+                    || scl % seg != 0
+                    || !(1..=32).contains(&fb)
+                {
                     return Err(bad());
                 }
-                let rec = field(&t["recs"], scl + 3 * seg, rb, 0, rb as u32)?;
+                let cells = scl.checked_add(3 * seg).ok_or_else(bad)?;
+                let rec = field(&t["recs"], cells, rb, 0, rb as u32)?;
                 // 各欄 ≤ 57 位元（col_bits），1 << n 不會溢位
                 if luts.len() != cb.len() || luts.iter().zip(&cb).any(|(l, &n)| l.len() != 1 << n) {
                     return Err(bad());
@@ -460,9 +474,9 @@ impl BackoffLm {
         };
         let expert = |x: &Value| -> Result<Expert, String> {
             Ok(Expert {
-                uni: table(&x["uni"])?,
-                bi: table(&x["bi"])?,
-                tri: table(&x["tri"])?,
+                uni: table(&x["uni"], 2)?,
+                bi: table(&x["bi"], 2)?,
+                tri: table(&x["tri"], 1)?,
                 unseen: x["unseen"].as_f64().ok_or_else(bad)?,
             })
         };
@@ -506,6 +520,19 @@ mod tests {
         // 標頭說的槽數比紀錄陣列大：載入就回錯，不是查詢時才 panic
         let bad = r#"{"seed":0,"nb":1,"ns":100000,"pilotBits":0,"pilots":[0,9],"fpBits":12,"colBits":[4,3],"recs":[0,9],"luts":[[0,8],[0,8]]}"#;
         assert!(super::BackoffLm::load(&write(b"ZYLMBO02", bad, 16)).is_err());
+        // 碼本長度大到起點＋長度繞回來（release 不檢查溢位）：以前載入成功、查詢讀到映射外
+        let wrap = r#"{"seed":0,"nb":1,"ns":1,"pilotBits":0,"pilots":[0,9],"fpBits":12,"colBits":[4,3],"recs":[0,9],"luts":[[0,18446744073709551000],[0,8]]}"#;
+        assert!(super::BackoffLm::load(&write(b"ZYLMBO02", wrap, 16)).is_err());
+        // 一元、二元表少一欄（查詢要第 1 欄的退回權重）：以前查到時才 index 越界
+        let one = r#"{"seed":0,"nb":1,"ns":1,"pilotBits":0,"pilots":[0,9],"fpBits":12,"colBits":[4],"recs":[0,9],"luts":[[0,8]]}"#;
+        assert!(super::BackoffLm::load(&write(b"ZYLMBO02", one, 16)).is_err());
+        // 第 3 版段長大到 scl + 3·seg 溢位
+        let huge = r#"{"seed":0,"segLen":4611686018427387904,"scl":4611686018427387904,"fpBits":16,"colBits":[8,8],"recs":[0,24],"luts":[[0,8],[0,8]]}"#;
+        assert!(super::BackoffLm::load(&write(b"ZYLMBO03", huge, 24)).is_err());
+        // 標頭被截斷：回錯，不 panic
+        let f = crate::testutil::temp_file("lm.bo.bin");
+        std::fs::write(&f, b"ZYLMBO03\xff\x00\x00\x00{").unwrap();
+        assert!(super::BackoffLm::load(f.to_str().unwrap()).is_err());
     }
 
     /// 第 3 版：詞一元表只有「你」一筆（段長 1、四格），其他表全 0

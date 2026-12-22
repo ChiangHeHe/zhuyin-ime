@@ -59,7 +59,7 @@ NODE_OPTIONS=--max-old-space-size=34000 npx tsx packages/lm/src/train.ts data/pr
 
 ### Engine (`native/`)
 
-L1–L5、L3、X2、`ImeEngine`（`engine.rs`）、PIME 後端協定（`pime.rs`）；打字中私有記憶體約 3–5MB（`lm.bo.bin`、`lexicon.bin` 都是記憶體映射，`docs/PROJECT.md` §5、docs/MEMORY.md §12）。指令從 repo 根目錄跑，`ZHUYIN_DATA=<data>`（預設 `data`），用法見 `native/src/main.rs` 檔頭：
+L1–L5、L3、X2、`ImeEngine`（`engine.rs`）、PIME 後端協定（`pime.rs`）；打字中私有記憶體約 3–6MB（`lm.bo.bin`、`lexicon.bin` 都是記憶體映射，`docs/PROJECT.md` §5、docs/MEMORY.md §12）。指令從 repo 根目錄跑，`ZHUYIN_DATA=<data>`（預設 `data`），用法見 `native/src/main.rs` 檔頭：
 
 - `eval [fails-out]`：`eval/colloquial`、`written`、`mixed` 的句準（dev＝偶數句／test＝奇數句）、字準、N-best oracle、延遲。一設定一行程，用環境變數換設定：`ZHUYIN_A`（預設 1）、`ZHUYIN_GAMMA`、`ZHUYIN_POLY`、`ZHUYIN_POLY_MINOR`、`ZHUYIN_BEAM`、`ZHUYIN_NBEST`、`ZHUYIN_LM`；L3：`ZHUYIN_NOISE=key,cog`（`noise.rs` 注入合成錯誤，每句種子 1000+i）配 `ZHUYIN_L3=1` 或 `ZHUYIN_L3_SCALE=s`（代價 × s，另有 `_NASAL`、`_MAXALTS`），會多印「有錯的句子」與涵蓋率；`ZHUYIN_EVAL=<檔,…>` 換評測檔；`ZHUYIN_INCR=1` 逐音節比對增量解碼（`decode.rs` `Lattice`，`ImeEngine` 每鍵用它）與全量解碼，不同就 panic，並印每步延遲（改 `decode_in` 後必跑）。不讀 adapter.json。
 - `usage <usage.jsonl> [eval-out]`：使用紀錄的統計（不用改就對、每 100 字選字修正、最常改的字、L3 更正）；eval-out 轉成評測集格式（音節照實際打的）。紀錄由總控台的「使用紀錄」開關打開（config `usageLog`，預設關），每次送出 `ImeEngine` 往 `usage_lines` 加一行（`engine.rs` `usage_record`，有選字時另解碼一次求原本的第一名），`pime.rs` `flush_usage` 在每則請求後附加到設定檔旁的 `usage.jsonl`，超過 10MB 留後一半。

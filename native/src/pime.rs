@@ -290,6 +290,25 @@ pub struct Config {
     pub settings_file: Option<PathBuf>,
 }
 
+/// 讀學習檔；第二項：可不可以寫回。只有「還沒有這個檔」才從空的開始可以寫；
+/// 讀不到（被鎖、權限、不是 UTF-8）和讀不懂一樣：這次不學習、不寫檔，否則下次存檔會用空的蓋掉使用者的學習資料
+fn read_adapter(f: &std::path::Path) -> (x2::UserAdapter, bool) {
+    let e = match std::fs::read_to_string(f) {
+        Ok(s) => match x2::UserAdapter::from_json(&s) {
+            Ok(a) => return (a, true),
+            Err(e) => e,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (x2::UserAdapter::new(), true)
+        }
+        Err(e) => e.to_string(),
+    };
+    eprintln!("[pime] {} 讀不懂（{e}），這次不學習，原檔不動", f.display());
+    let mut a = x2::UserAdapter::new();
+    a.enabled = false;
+    (a, false)
+}
+
 /// 載入引擎。回傳值第二項：學習檔可不可以寫（讀不懂就不寫，免得蓋掉使用者的學習資料）
 fn load(cfg: &Config) -> Result<(ImeEngine, bool), String> {
     let lm = lm::BackoffLm::load(&format!("{}/models/lm.bo.bin", cfg.data))?;
@@ -297,19 +316,11 @@ fn load(cfg: &Config) -> Result<(ImeEngine, bool), String> {
     let mut dec = decode::Decoder::new(lm, lex, 1.0, 0.5);
     let legal = crate::load_legal(&cfg.data);
     let mut save_ok = true;
-    let mut adapter = cfg
-        .adapter_file
-        .as_ref()
-        .map(|f| match std::fs::read_to_string(f) {
-            Err(_) => x2::UserAdapter::new(),
-            Ok(s) => x2::UserAdapter::from_json(&s).unwrap_or_else(|e| {
-                eprintln!("[pime] {} 讀不懂（{e}），這次不學習，原檔不動", f.display());
-                save_ok = false;
-                let mut a = x2::UserAdapter::new();
-                a.enabled = false;
-                a
-            }),
-        });
+    let mut adapter = cfg.adapter_file.as_ref().map(|f| {
+        let (a, ok) = read_adapter(f);
+        save_ok = ok;
+        a
+    });
     // 使用者詞條（手動造詞＋歷史挖詞）注入解碼格，同 runtime.ts
     for e in adapter.iter_mut().flat_map(|a| a.drain_pending()) {
         dec.add_entry(&e.word, &e.readings);
@@ -1840,6 +1851,21 @@ mod tests {
         );
         assert_eq!(respond(&mut be, "c1|garbage"), None);
         assert_eq!(respond(&mut be, "no bar"), None);
+    }
+
+    #[test]
+    fn unreadable_adapter_is_not_overwritten() {
+        let dir = crate::testutil::temp_file("adapter-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 沒有這個檔：從空的開始、可以寫
+        let (a, ok) = read_adapter(&dir.join("none.json"));
+        assert!(ok && a.enabled);
+        // 讀不到（這裡用目錄代替被鎖住的檔）、讀不懂：不學習、不寫
+        let (a, ok) = read_adapter(&dir);
+        assert!(!ok && !a.enabled);
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "[]").unwrap();
+        assert!(!read_adapter(&bad).1);
     }
 
     #[test]

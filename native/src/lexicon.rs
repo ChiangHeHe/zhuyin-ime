@@ -98,27 +98,35 @@ impl Lexicon {
         let (map, len) = Mapping::open(path)?;
         let buf: &'static [u8] = unsafe { std::slice::from_raw_parts(map.0, len) };
         // 第 3 版多存 slots、wbase、wdelta 三段（lexbin.ts）；第 2 版照樣讀，載入時建
-        let v3 = match &buf[..8] {
-            b"ZYLEX003" => true,
-            b"ZYLEX002" => false,
+        let v3 = match buf.get(..8) {
+            Some(b"ZYLEX003") => true,
+            Some(b"ZYLEX002") => false,
             _ => return Err(format!("{path} 不是詞典索引格式")),
         };
-        let hlen = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        let layout: Value =
-            serde_json::from_slice(&buf[12..12 + hlen]).map_err(|e| e.to_string())?;
+        let cut = || format!("{path}：詞典索引檔被截斷");
+        let hlen = u32::from_le_bytes(buf.get(8..12).ok_or_else(cut)?.try_into().unwrap()) as usize;
+        let head = buf.get(12..12 + hlen).ok_or_else(cut)?;
+        let layout: Value = serde_json::from_slice(head).map_err(|e| e.to_string())?;
         let base = (12 + hlen).div_ceil(4) * 4;
-        let seg = |name: &str| -> &'static [u8] {
-            let o = layout[name][0].as_u64().unwrap() as usize;
-            let n = layout[name][1].as_u64().unwrap() as usize;
-            &buf[base + o..base + o + n]
+        let seg = |name: &str| -> Result<&'static [u8], String> {
+            let at = |i: usize| layout[name][i].as_u64().map(|x| x as usize);
+            let (o, n) = at(0)
+                .zip(at(1))
+                .ok_or_else(|| format!("{path}：缺 {name} 段"))?;
+            let o = base.checked_add(o).ok_or_else(cut)?;
+            buf.get(o..o.checked_add(n).ok_or_else(cut)?)
+                .ok_or_else(cut)
         };
-        let lines = |name: &str| -> Vec<&str> {
-            let s = std::str::from_utf8(seg(name)).unwrap();
-            if s.is_empty() {
+        let text_of = |name: &str| -> Result<&'static str, String> {
+            std::str::from_utf8(seg(name)?).map_err(|e| format!("{path}：{name} 段 {e}"))
+        };
+        let lines = |name: &str| -> Result<Vec<&str>, String> {
+            let s = text_of(name)?;
+            Ok(if s.is_empty() {
                 vec![]
             } else {
                 s.split('\n').collect()
-            }
+            })
         };
         // 映射起點按頁對齊、各段 4 位元組對齊（toBytes），typed view 直接指進去
         fn cast<T>(b: &'static [u8]) -> &'static [T] {
@@ -126,26 +134,34 @@ impl Lexicon {
             unsafe { std::slice::from_raw_parts(b.as_ptr() as *const T, b.len() / size_of::<T>()) }
         }
 
-        let syl_id = lines("syllables")
+        let syl_id = lines("syllables")?
             .iter()
             .enumerate()
             .map(|(i, s)| (s.to_string(), i as u16))
             .collect();
-        let poly_set = lines("poly")
+        let poly_set = lines("poly")?
             .iter()
             .filter_map(|l| l.split_once('\t'))
             .collect();
         // 直接沿用 words 段（換行分隔），不逐詞複製
-        let text = std::str::from_utf8(seg("words")).unwrap();
-        let rd: &[u16] = cast(seg("rd"));
-        let rd_off: &[u32] = cast(seg("rdOff"));
-        let n = rd_off.len() - 1;
+        let text = text_of("words")?;
+        let rd: &[u16] = cast(seg("rd")?);
+        let rd_off: &[u32] = cast(seg("rdOff")?);
+        let n = rd_off.len().checked_sub(1).ok_or_else(cut)?;
         let (wbase, wdelta, slots) = if v3 {
-            let (b, d, s): (&[u32], &[u16], &[u32]) =
-                (cast(seg("wbase")), cast(seg("wdelta")), cast(seg("slots")));
-            // 表太小 find_key 會繞不出來；詞起點對不上 text 會切出亂碼
+            let (b, d, s): (&[u32], &[u16], &[u32]) = (
+                cast(seg("wbase")?),
+                cast(seg("wdelta")?),
+                cast(seg("slots")?),
+            );
+            // 詞起點對不上 text 會切出亂碼。表沒有空槽 find_key 會繞不出來（PIME 後端卡住），
+            // 槽裡的讀音編號越界會 panic：掃一次表（約 1MB、1ms 內）
             let end = if text.is_empty() { 0 } else { text.len() + 1 };
+            let km = key_mask(n);
             if s.len() != n + n / 4 + 1
+                || !s.contains(&0)
+                || s.iter()
+                    .any(|&x| x != 0 && !(1..=n).contains(&((x & km) as usize)))
                 || b.len() != d.len().div_ceil(64)
                 || d.last()
                     .map(|&x| b[(d.len() - 1) / 64] as usize + x as usize)
@@ -169,8 +185,8 @@ impl Lexicon {
             wdelta,
             rd,
             rd_off,
-            wl: cast(seg("wl")),
-            w_off: cast(seg("wOff")),
+            wl: cast(seg("wl")?),
+            w_off: cast(seg("wOff")?),
             slots,
             kmask: key_mask(n),
             poly: vec![],
@@ -447,6 +463,32 @@ mod tests {
         );
         // 空詞典也讀得了
         assert_eq!(lexicon(&[], &[]).word_count(), 0);
+    }
+
+    #[test]
+    fn v3_rejects_bad_slots_and_truncation() {
+        let f = crate::testutil::lexicon_file(&[("ㄋㄧˇ", "你"), ("ㄏㄠˇ", "好")], &[], true);
+        let buf = std::fs::read(&f).unwrap();
+        let hlen = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let h: serde_json::Value = serde_json::from_slice(&buf[12..12 + hlen]).unwrap();
+        let o = (12 + hlen).div_ceil(4) * 4 + h["slots"][0].as_u64().unwrap() as usize;
+        let n = h["slots"][1].as_u64().unwrap() as usize;
+        let load = |b: &[u8]| {
+            let g = crate::testutil::temp_file("lexicon.bin");
+            std::fs::write(&g, b).unwrap();
+            super::Lexicon::load(g.to_str().unwrap())
+        };
+        // 沒有空槽（find_key 會繞不出來）、讀音編號越界：載入就回錯
+        for v in [1u32, 3] {
+            let mut b = buf.clone();
+            for c in b[o..o + n].chunks_mut(4) {
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+            assert!(load(&b).is_err());
+        }
+        // 截斷：回錯，不 panic
+        assert!(load(&buf[..buf.len() - 8]).is_err());
+        assert!(load(&buf[..10]).is_err());
     }
 
     #[test]

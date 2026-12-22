@@ -98,8 +98,9 @@ function Source-Files {
   $files
 }
 
-# 放一個檔案，中間不會有「沒有這個檔」的空窗：先複製成 .new，舊檔改名成 *.old-<時間>（執行中的執行檔、
-# 映射中的模型、詞典不能覆寫但可以改名），再把 .new 改名過去；最後一步失敗就把舊檔改回來。內容相同就不動
+# 放一個檔案：先複製成 .new，舊檔改名成 *.old-<時間>（執行中的執行檔、映射中的模型、詞典不能覆寫但可以改名），
+# 再把 .new 改名過去；最後一步失敗就把舊檔改回來。兩次改名之間有一瞬間沒有這個檔（後端只在載入時開檔，
+# 剛好撞上時載入失敗、之後會再試）。內容相同就不動
 function Put-File([string]$from, [string]$to) {
   New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
   if ((Test-Path $to) -and (Get-FileHash $from).Hash -eq (Get-FileHash $to).Hash) { return }
@@ -464,6 +465,17 @@ if (Test-Path $dest) {
   # 備份目前這版給 -Rollback 用。重裝同一個執行檔（例如連裝兩次）不覆蓋，不然上一版會被換成這一版
   if (-not $exeChanged -and (Test-Path $prev)) { Write-Host "執行檔和目前裝的相同，保留原本的 $prev" } else { Backup $dest $prev }
 }
+# PIME 太舊（< 2.0.0-beta2）時後端不能重開，執行中的舊後端閒置卸載後會重讀模型與詞典；新格式它讀不了，
+# 要登出才打得出注音。這時先只換執行檔等其他檔，data\ 等登出後（新版後端在跑）再執行一次才換
+$pimeVer = Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $Pime 'version.txt')
+$pimeOk = $pimeVer -and (Pime-VersionOk $pimeVer.Trim())
+$running = [bool](Get-Process zhuyin-native -ErrorAction SilentlyContinue |
+    Where-Object { -not $_.Path -or $_.Path.StartsWith($Pime, [StringComparison]::OrdinalIgnoreCase) })
+$held = @()
+if ($installed -and $exeChanged -and -not $pimeOk -and $running) {
+  $held = @($files.Keys | Where-Object { $_ -like 'data\*' -and (Test-Path (Join-Path $dest $_)) })
+  foreach ($k in $held) { $files.Remove($k) }
+}
 Put-Files $dest $files
 if (-not $installed) {
   $list += [pscustomobject]@{ name = $name; command = "$name\zhuyin-native.exe"; workingDir = $name; params = 'pime' }
@@ -482,9 +494,12 @@ if (-not $installed) {
 } else {
   if (-not $registered) { Write-Host '輸入法沒有註冊在 Windows 裡，已重新註冊：請登出再登入' }
   Write-Host "已更新 $dest（上一版在 $prev，可用 -Rollback 換回）"
-  Write-Host '模型在下次載入時換新（閒置卸載後或切回這個輸入法時）'
-  $ver = Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $Pime 'version.txt')
-  if ($ver -and (Pime-VersionOk $ver.Trim())) {
+  if ($held) {
+    Write-Host '模型與詞典這次沒換：執行中的舊後端讀不了新格式。請登出再登入後，再執行一次 install.cmd' -ForegroundColor Yellow
+  } else {
+    Write-Host '模型在下次載入時換新（閒置卸載後或切回這個輸入法時）'
+  }
+  if ($pimeOk) {
     if (-not $exeChanged) {
       Write-Host '執行檔和目前裝的相同，後端照常執行'
     } elseif (Restart-Backend) {
