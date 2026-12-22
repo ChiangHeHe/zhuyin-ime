@@ -1,4 +1,4 @@
-//! 單元測試用的極小資料：手造 lexicon.bin（ZYLEX002）與平坦的 lm.bo.bin（所有查詢都查不到、回 unseen），
+//! 單元測試用的極小資料：手造 lexicon.bin（ZYLEX003，lexicon_file 也能造 ZYLEX002）與平坦的 lm.bo.bin（所有查詢都查不到、回 unseen），
 //! 不需要 data/ 裡的大模型。平坦 LM 下每個詞分數相同，所以詞數少（長詞）的路徑贏。
 use crate::decode::Decoder;
 use crate::engine::ImeEngine;
@@ -29,6 +29,15 @@ pub fn pack(magic: &[u8], header: &str, align: usize, data: &[u8]) -> Vec<u8> {
 
 /// entries：(讀音（音節以空白相接）, 詞)，同讀音依出現順序＝高頻在前；poly：(破音單字, 主讀音)
 pub fn lexicon(entries: &[(&str, &str)], poly: &[(&str, &str)]) -> Lexicon {
+    Lexicon::load(lexicon_file(entries, poly, true).to_str().unwrap()).unwrap()
+}
+
+/// 寫出 lexicon.bin；v3＝false 寫第 2 版（沒有 slots、wbase、wdelta，載入時建）
+pub fn lexicon_file(
+    entries: &[(&str, &str)],
+    poly: &[(&str, &str)],
+    v3: bool,
+) -> std::path::PathBuf {
     let mut syls: Vec<&str> = vec![];
     let mut words: Vec<&str> = vec![];
     let mut keys: Vec<(&str, Vec<u32>)> = vec![];
@@ -59,10 +68,11 @@ pub fn lexicon(entries: &[(&str, &str)], poly: &[(&str, &str)]) -> Lexicon {
         w_off.push(wl.len() as u32);
     }
     let poly: Vec<String> = poly.iter().map(|(w, r)| format!("{w}\t{r}")).collect();
-    let segs: Vec<(&str, Vec<u8>)> = vec![
+    let text = words.join("\n");
+    let mut segs: Vec<(&str, Vec<u8>)> = vec![
         ("syllables", syls.join("\n").into_bytes()),
         ("poly", poly.join("\n").into_bytes()),
-        ("words", words.join("\n").into_bytes()),
+        ("words", text.clone().into_bytes()),
         ("rd", rd.iter().flat_map(|x| x.to_le_bytes()).collect()),
         (
             "rdOff",
@@ -71,6 +81,23 @@ pub fn lexicon(entries: &[(&str, &str)], poly: &[(&str, &str)]) -> Lexicon {
         ("wl", wl.iter().flat_map(|x| x.to_le_bytes()).collect()),
         ("wOff", w_off.iter().flat_map(|x| x.to_le_bytes()).collect()),
     ];
+    if v3 {
+        // TS toBytes 建的表與 Rust 第 2 版載入時建的相同
+        let (wbase, wdelta) = crate::lexicon::word_starts(&text);
+        let slots = crate::lexicon::build_slots(&rd, &rd_off);
+        segs.push((
+            "slots",
+            slots.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ));
+        segs.push((
+            "wbase",
+            wbase.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ));
+        segs.push((
+            "wdelta",
+            wdelta.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ));
+    }
     let (mut data, mut layout) = (vec![], serde_json::Map::new());
     // 各段 4 位元組對齊（同 TS toBytes；Rust 直接指進映射）
     for (name, bytes) in segs {
@@ -80,8 +107,9 @@ pub fn lexicon(entries: &[(&str, &str)], poly: &[(&str, &str)]) -> Lexicon {
     }
     let header = serde_json::Value::Object(layout).to_string();
     let f = temp_file("lexicon.bin");
-    std::fs::write(&f, pack(b"ZYLEX002", &header, 4, &data)).unwrap();
-    Lexicon::load(f.to_str().unwrap()).unwrap()
+    let magic = if v3 { b"ZYLEX003" } else { b"ZYLEX002" };
+    std::fs::write(&f, pack(magic, &header, 4, &data)).unwrap();
+    f
 }
 
 /// 每張表都只有一格、紀錄全 0（指紋 0 永遠不中），所以每個詞、每個字都是 unseen

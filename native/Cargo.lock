@@ -126,6 +126,7 @@ name = "zhuyin-native"
 version = "1.0.9"
 dependencies = [
  "indexmap",
+ "serde_core",
  "serde_json",
 ]
 

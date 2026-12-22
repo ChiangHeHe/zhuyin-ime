@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 indexmap = "2"
+# 只要 Visitor 等 trait（x2.rs 逐筆讀 adapter.json）；serde_json 本來就依賴它，不多編新套件
+serde_core = "1"
 # float_roundtrip：模型檔標頭的 unseen 等浮點數要和 JS 解析到同一個位元（預設解析末位會差）
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 

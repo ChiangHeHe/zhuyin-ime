@@ -3,17 +3,20 @@
  *
  * - 讀音存成音節編號（Uint16）串，不存「ㄧ ㄉㄧㄥ」這種鍵字串；查詢時從音節陣列直接算雜湊，不組字串。
  * - 每個讀音的詞清單是一段 Uint32 詞編號（高頻在前），詞字串每個只存一份。
- * - 開放定址表（Int32）放鍵編號；比對時逐音節比，不會誤中。
+ * - 開放定址表（Uint32，負載約 0.8）：槽＝鍵編號＋1（kmask 內的低位）｜雜湊的其餘高位，0＝空；
+ *   比對時先比雜湊高位，再逐音節比，不會誤中。表與 Rust native/src/lexicon.rs 同一種，存進檔裡讓 Rust 直接映射。
  * - 可存成位元組（toBytes／fromBytes），載入時不必解析 lexicon.jsonl。core 不做 IO，檔案由呼叫端讀寫。
  * 執行中新增的詞（使用者造詞、挖詞）放在小的 Map 疊加層，接在原清單後面。
  */
 import type { LexiconEntry } from './index.js';
 
-const MAGIC = 'ZYLEX002';
+const MAGIC = 'ZYLEX003';
 
 export class LexiconIndex {
   private readonly sylId = new Map<string, number>();
-  private slots: Int32Array;
+  private readonly slots: Uint32Array;
+  /** 槽裡鍵編號＋1 佔的低位 */
+  private readonly kmask: number;
   /** 疊加層：已有讀音的新詞（鍵編號 → 詞）、全新讀音（雜湊 → [音節編號, 詞]） */
   private readonly extraByKey = new Map<number, string[]>();
   private readonly extraNew = new Map<number, Array<{ ids: number[]; words: string[] }>>();
@@ -31,16 +34,23 @@ export class LexiconIndex {
     private readonly wOff: Uint32Array,
     /** 有多個讀音的單字（破音字）→ 主讀音（詞典的第一個讀音，依 libchewing 讀音頻率排） */
     readonly polySingle: ReadonlyMap<string, string>,
+    /** 讀音雜湊表（fromBytes 從檔裡拿；沒給就建） */
+    slots?: Uint32Array,
   ) {
     syllables.forEach((s, i) => this.sylId.set(s, i));
     const n = rdOff.length - 1;
-    let cap = 16;
-    while (cap < n / 0.6) cap *= 2;
-    this.slots = new Int32Array(cap).fill(-1);
+    this.kmask = n === 0 ? 0 : 0xffffffff >>> Math.clz32(n);
+    if (slots) {
+      this.slots = slots;
+      return;
+    }
+    const cap = n + Math.floor(n / 4) + 1;
+    this.slots = new Uint32Array(cap);
     for (let k = 0; k < n; k++) {
-      let i = this.hashRange(k) & (cap - 1);
-      while (this.slots[i] !== -1) i = (i + 1) & (cap - 1);
-      this.slots[i] = k;
+      const h = this.hashRange(k);
+      let i = h % cap;
+      while (this.slots[i] !== 0) i = i + 1 === cap ? 0 : i + 1;
+      this.slots[i] = (h & ~this.kmask) | (k + 1);
     }
   }
 
@@ -150,10 +160,12 @@ export class LexiconIndex {
   /** 基本索引裡的鍵編號；沒有回 −1（需先 toIds） */
   private findKey(h: number): number {
     const ids = this.ids;
-    const mask = this.slots.length - 1;
-    for (let i = h & mask; ; i = (i + 1) & mask) {
-      const k = this.slots[i]!;
-      if (k === -1) return -1;
+    const cap = this.slots.length;
+    for (let i = h % cap; ; i = i + 1 === cap ? 0 : i + 1) {
+      const s = this.slots[i]!;
+      if (s === 0) return -1;
+      if (((s ^ h) & ~this.kmask) !== 0) continue;
+      const k = (s & this.kmask) - 1;
       const lo = this.rdOff[k]!;
       if (this.rdOff[k + 1]! - lo !== ids.length) continue;
       let j = 0;
@@ -225,17 +237,35 @@ export class LexiconIndex {
   /**
    * 存成位元組：magic、u32 標頭長度、JSON 標頭（各段位置），之後是 4 位元組對齊的各段。
    * 只存基本索引，不含執行中新增的詞。
+   * slots、wbase、wdelta 只給 Rust 用（直接指進映射，不在堆積上建）：詞的起點（換行分隔的 words 段裡的位元組位置，
+   * 詞數＋1 個，最後一個是結尾＋1）＝wbase[i / 64] + wdelta[i]。
    */
   toBytes(): Uint8Array {
     const enc = new TextEncoder();
+    const words = enc.encode(this.words.join('\n'));
+    const starts = [0];
+    if (words.length) {
+      words.forEach((b, i) => b === 10 && starts.push(i + 1));
+      starts.push(words.length + 1);
+    }
+    const wbase = new Uint32Array(Math.ceil(starts.length / 64));
+    const wdelta = Uint16Array.from(starts, (o, i) => {
+      if (i % 64 === 0) wbase[i / 64] = o;
+      const d = o - wbase[i >> 6]!;
+      if (d > 0xffff) throw new Error('詞典索引：64 個詞超過 64KB');
+      return d;
+    });
     const parts: Record<string, Uint8Array> = {
       syllables: enc.encode(this.syllables.join('\n')),
-      words: enc.encode(this.words.join('\n')),
+      words,
       poly: enc.encode([...this.polySingle].map(([w, r]) => `${w}\t${r}`).join('\n')),
       rd: bytes(this.rd),
       rdOff: bytes(this.rdOff),
       wl: bytes(this.wl),
       wOff: bytes(this.wOff),
+      slots: bytes(this.slots),
+      wbase: bytes(wbase),
+      wdelta: bytes(wdelta),
     };
     const layout: Record<string, [number, number]> = {};
     let off = 0;
@@ -264,9 +294,10 @@ export class LexiconIndex {
       [number, number]
     >;
     const base = Math.ceil((h0 + hlen) / 4) * 4;
+    for (const [o, n] of Object.values(layout))
+      if (base + o + n > buf.length) throw new Error('詞典索引檔被截斷');
     const seg = (name: string): Uint8Array => {
       const [o, n] = layout[name]!;
-      if (base + o + n > buf.length) throw new Error('詞典索引檔被截斷');
       // 要複製：Node 的 Buffer.slice 只是 view，.buffer 會是整個檔案
       return new Uint8Array(buf.subarray(base + o, base + o + n));
     };
@@ -283,6 +314,7 @@ export class LexiconIndex {
       u32('wl'),
       u32('wOff'),
       new Map(text('poly').map((l) => l.split('\t') as [string, string])),
+      u32('slots'),
     );
   }
 }

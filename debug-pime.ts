@@ -855,6 +855,6 @@ console.log(
     `冷啟動 ${coldMs.toFixed(0)}ms | 每鍵 p50 ${pct(0.5)} p95 ${pct(0.95)} p99 ${pct(0.99)} max ${sorted.at(-1)!.toFixed(2)} ms | ` +
     `Enter ${(commitLat.reduce((a, b) => a + b, 0) / commitLat.length).toFixed(2)}ms | ` +
     `CPU ${((after.cpu - before.cpu) / lat.length).toFixed(2)} ms/鍵 | ` +
-    `後端 WS ${after.ws.toFixed(0)}MB private ${after.priv.toFixed(0)}MB peak ${after.peak.toFixed(0)}MB`,
+    `後端 WS ${after.ws.toFixed(1)}MB private ${before.priv.toFixed(1)}→${after.priv.toFixed(1)}MB（開打前→打完） peak ${after.peak.toFixed(1)}MB`,
 );
 for (const f of fails) console.log(`  ✗ ${f}`);
