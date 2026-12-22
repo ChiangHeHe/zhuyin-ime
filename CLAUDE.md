@@ -55,7 +55,7 @@ NODE_OPTIONS=--max-old-space-size=34000 npx tsx packages/lm/src/train.ts data/pr
 - 有字的音節打錯（魔跳出→沒跳出）：解碼後的單字局部修正 `refine`（預設開；上一鍵已更正的字加 `refine_sticky` 3 防退回，`ZHUYIN_FLIP=1 eval` 數退回）、選字視窗的更正字排法 `MenuRank`、學打錯習慣 `Channel::learn`；實驗指令 `zhuyin-native menu`／`habit`（`exp.rs`），數字見 docs/MEMORY.md §8。
 - 挖詞：`npx tsx packages/data-pipeline/scripts/mine-words.ts [lm.tsv] [lexicon.jsonl] [mined.jsonl]`（約 3 分鐘）從 lm.tsv 的詞計數挖常用複合詞 → `data/processed/mined.jsonl`（provenance=mined），`npm run data:lexicon` 合併進詞典；之後要重訓 lm.tsv、重建 lm.bo.bin 新詞才有機率。門檻與數字見 docs/MEMORY.md §7。
 - 記憶體分析、微軟注音的宿主方式、縮小方案、挖詞與中英混打的實驗：`docs/MEMORY.md`（檔頭是現況表，下面是依日期的實驗紀錄）。PIME 的架構、協定、後端生命週期、當機事故：`docs/PIME-NOTES.md`。安裝到 PIME 的教學：`docs/PIME-INSTALL.md`。
-- 已量過、不要重試：開放定址 fp=32 句 −1.5／−2.6（查不到的鍵約 0.7% 誤中）；load 0.9 慢約 25%；q6／q4 有損；mmap 對 TS 的雜湊表無效（10 句內讀到 91–100% 的頁）。
+- 已量過、不要重試：開放定址 fp=32 句 −1.5／−2.6（查不到的鍵約 0.7% 誤中）；load 0.9 慢約 25%；q6／q4 有損；mmap 對 TS 的雜湊表無效（10 句內讀到 91–100% 的頁）；送出後接著打時沿用剛送出的末兩詞當前文，使用紀錄重播修好 17、弄壞 25（docs/MEMORY.md §11）。
 
 ### Engine (`native/`)
 
