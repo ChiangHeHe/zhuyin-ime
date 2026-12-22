@@ -38,8 +38,12 @@ extern "system" {
 /// 從上次呼叫到現在有沒有按過滑鼠鍵（左、右、中）。低位元「之後按過」是全系統共用的，
 /// 別的程式先讀走就看不到：只會少擋，不會誤擋
 /// 三個鍵都要讀（各自清掉低位元），所以用 fold，不用會提早結束的 any
+/// ZHUYIN_NO_MOUSE：不看真的滑鼠（debug-pime.ts 用；檢查時使用者剛好在點滑鼠，Shift 就不算單按）
 #[allow(clippy::unnecessary_fold)]
 fn mouse_pressed() -> bool {
+    if std::env::var_os("ZHUYIN_NO_MOUSE").is_some() {
+        return false;
+    }
     [1, 2, 4].iter().fold(
         false,
         |any, &vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8001 != 0 || any,

@@ -471,8 +471,12 @@ $pimeVer = Get-Content -Raw -ErrorAction SilentlyContinue (Join-Path $Pime 'vers
 $pimeOk = $pimeVer -and (Pime-VersionOk $pimeVer.Trim())
 $running = [bool](Get-Process zhuyin-native -ErrorAction SilentlyContinue |
     Where-Object { -not $_.Path -or $_.Path.StartsWith($Pime, [StringComparison]::OrdinalIgnoreCase) })
+# 沒登出就再執行一次：執行檔已經相同，但舊後端還在跑。它的執行檔改名成 *.old-<時間>、刪不掉，用這個認
+$oldExes = Join-Path $dest 'zhuyin-native.exe.old-*'
+Remove-Item $oldExes -Force -ErrorAction SilentlyContinue
+$oldRunning = ($exeChanged -and $running) -or (Test-Path $oldExes)
 $held = @()
-if ($installed -and $exeChanged -and -not $pimeOk -and $running) {
+if ($installed -and -not $pimeOk -and $oldRunning) {
   $held = @($files.Keys | Where-Object { $_ -like 'data\*' -and (Test-Path (Join-Path $dest $_)) })
   foreach ($k in $held) { $files.Remove($k) }
 }

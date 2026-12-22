@@ -91,6 +91,8 @@ const child = spawn(be.exe, be.args, {
   env: {
     ZHUYIN_ADAPTER: 'off',
     ZHUYIN_LOG: 'off',
+    // 後端放開 Shift 時會讀真的滑鼠鍵；檢查不能受使用者正在點滑鼠影響
+    ZHUYIN_NO_MOUSE: '1',
     // 行為檢查會改設定檔（Shift 選項），不能碰使用者的 %APPDATA%\PIME\zhuyin\config.json
     ZHUYIN_CONFIG: configFile,
     ...process.env,
