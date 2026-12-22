@@ -1,5 +1,5 @@
-//! 退回式語言模型 lm.bo.bin（第 2 版，ZYLMBO02）的唯讀移植：packages/lm/src/backoff.ts（BackoffLM）
-//! 與 hashtable.ts（雜湊、PackedTable）。雜湊逐 UTF-16 碼元餵入（JS charCodeAt），結果與 TS 逐位元相同。
+//! 退回式語言模型 lm.bo.bin（第 3 版 ZYLMBO03，讀第 1、2 版）的唯讀移植：packages/lm/src/backoff.ts（BackoffLM）
+//! 與 hashtable.ts（雜湊、FuseTable、PackedTable）。雜湊逐 UTF-16 碼元餵入（JS charCodeAt），結果與 TS 逐位元相同。
 use serde_json::Value;
 use std::os::windows::io::AsRawHandle;
 
@@ -161,10 +161,25 @@ impl Field {
     }
 }
 
-/// 最小完美雜湊表（hashtable.ts PackedTable／PerfectTable），陣列直接指進模型檔的映射。
-/// 第 2 版每槽一筆紀錄（指紋、欄 0、欄 1… 同一處）；第 1 版指紋、各欄是各自的陣列。指紋 0＝空槽。
+/// 模型檔裡的一張表；陣列直接指進模型檔的映射。
 /// 'static 是假的：只在擁有映射的 BackoffLm 活著時有效，不能拿出 BackoffLm 外
-struct Table {
+enum Table {
+    Phf(Phf),
+    Fuse(Fuse),
+}
+
+impl Table {
+    fn found(&self, h: (u32, u32), col: usize) -> f64 {
+        match self {
+            Table::Phf(t) => t.found(h, col),
+            Table::Fuse(t) => t.found(h, col),
+        }
+    }
+}
+
+/// 最小完美雜湊表（第 1、2 版；hashtable.ts PackedTable／PerfectTable）。
+/// 第 2 版每槽一筆紀錄（指紋、欄 0、欄 1… 同一處）；第 1 版指紋、各欄是各自的陣列。指紋 0＝空槽。
+struct Phf {
     seed: u32,
     nb: usize,
     ns: usize,
@@ -174,7 +189,7 @@ struct Table {
     luts: Vec<&'static [f64]>,
 }
 
-impl Table {
+impl Phf {
     fn found(&self, (h1, h2): (u32, u32), col: usize) -> f64 {
         let b = pick(fmix(h2 ^ self.seed), self.nb);
         let p = self.pilots.get(b) as u32;
@@ -187,6 +202,43 @@ impl Table {
             return 0.0;
         }
         self.luts[col][self.cols[col].get(s) as usize]
+    }
+}
+
+/// binary fuse 4 路 static function（第 3 版；hashtable.ts FuseTable）：鍵的四格紀錄 XOR 起來＝
+/// 那個鍵的紀錄（指紋‖欄 0‖欄 1…，低位元在前）。四格互不相依，記憶體可以同時讀
+struct Fuse {
+    seed: u32,
+    /// 段長（2 的冪）
+    seg: usize,
+    /// 第一格的範圍；總格數 scl + 3·seg
+    scl: usize,
+    /// 每格一筆 n＝紀錄位元數
+    rec: Field,
+    fp_bits: u32,
+    /// 各欄（位元起點, 位元數）
+    cols: Vec<(u32, u32)>,
+    /// 長度都是 2^欄位元數（載入時檢查），亂碼也不會越界
+    luts: Vec<&'static [f64]>,
+}
+
+impl Fuse {
+    /// hashtable.ts fusePos 加 FuseTable.found
+    fn found(&self, (h1, h2): (u32, u32), col: usize) -> f64 {
+        let x = fmix(h1 ^ self.seed);
+        let y = fmix(h2 ^ x);
+        let z = fmix(y ^ 0x9e37_79b9);
+        let m = self.seg - 1;
+        let p = pick(x, self.scl);
+        let v = self.rec.get(p)
+            ^ self.rec.get((p + self.seg) ^ (y as usize & m))
+            ^ self.rec.get((p + 2 * self.seg) ^ ((y >> 16) as usize & m))
+            ^ self.rec.get((p + 3 * self.seg) ^ (z as usize & m));
+        if v & ((1 << self.fp_bits) - 1) != ((h2 as u64) >> (32 - self.fp_bits)).max(1) {
+            return 0.0;
+        }
+        let (off, n) = self.cols[col];
+        self.luts[col][((v >> off) & ((1 << n) - 1)) as usize]
     }
 }
 
@@ -258,15 +310,16 @@ impl BackoffLm {
     }
 
     /// BackoffLM.save 的格式：magic、u32 標頭長度、JSON 標頭，之後是 8 位元組對齊的陣列。
-    /// 讀第 2 版（ZYLMBO02，位元緊密）與第 1 版（ZYLMBO01）：安裝後換回上一版時，
+    /// 讀第 3 版（ZYLMBO03，binary fuse）、第 2 版（ZYLMBO02，位元緊密）與第 1 版（ZYLMBO01）：安裝後換回上一版時，
     /// 還在跑的新執行檔會在閒置卸載後讀到舊模型（native/pime/install.ps1 -Rollback）
     pub fn load(path: &str) -> Result<BackoffLm, String> {
         let (map, len) = Mapping::open(path)?;
         // 映射起點按頁對齊，檔內陣列 8 位元組對齊，typed view 可以直接指進去
         let buf: &'static [u8] = unsafe { std::slice::from_raw_parts(map.0, len) };
-        let v2 = match buf.get(..8) {
-            Some(b"ZYLMBO02") => true,
-            Some(b"ZYLMBO01") => false,
+        let ver = match buf.get(..8) {
+            Some(b"ZYLMBO03") => 3,
+            Some(b"ZYLMBO02") => 2,
+            Some(b"ZYLMBO01") => 1,
             _ => return Err(format!("{path} 不是退回式模型")),
         };
         let hlen = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
@@ -304,21 +357,62 @@ impl BackoffLm {
             Ok(unsafe { std::slice::from_raw_parts(p as *const f64, n / 8) })
         };
         let num = |t: &Value, k: &str| t[k].as_u64().ok_or_else(bad).map(|x| x as usize);
+        let col_bits = |t: &Value| -> Result<Vec<usize>, String> {
+            t["colBits"]
+                .as_array()
+                .ok_or_else(bad)?
+                .iter()
+                // 一欄超過 57 位元就不合（先擋，加總才不會溢位）
+                .map(|n| {
+                    n.as_u64()
+                        .filter(|&n| n <= 57)
+                        .map(|n| n as usize)
+                        .ok_or_else(bad)
+                })
+                .collect()
+        };
         let table = |t: &Value| -> Result<Table, String> {
             let luts = t["luts"].as_array().ok_or_else(bad)?;
             let luts: Vec<&'static [f64]> = luts.iter().map(lut).collect::<Result<_, _>>()?;
+            let seed = num(t, "seed")? as u32;
+            if ver == 3 {
+                let (seg, scl, fb) = (num(t, "segLen")?, num(t, "scl")?, num(t, "fpBits")?);
+                let cb = col_bits(t)?;
+                let rb = fb + cb.iter().sum::<usize>();
+                // 段長是 2 的冪、scl 是段長的倍數：四格都落在 scl + 3·seg 格內
+                if !seg.is_power_of_two() || scl == 0 || scl % seg != 0 || !(1..=32).contains(&fb) {
+                    return Err(bad());
+                }
+                let rec = field(&t["recs"], scl + 3 * seg, rb, 0, rb as u32)?;
+                // 各欄 ≤ 57 位元（col_bits），1 << n 不會溢位
+                if luts.len() != cb.len() || luts.iter().zip(&cb).any(|(l, &n)| l.len() != 1 << n) {
+                    return Err(bad());
+                }
+                let mut off = fb;
+                let cols = cb
+                    .iter()
+                    .map(|&n| {
+                        off += n;
+                        ((off - n) as u32, n as u32)
+                    })
+                    .collect();
+                return Ok(Table::Fuse(Fuse {
+                    seed,
+                    seg,
+                    scl,
+                    rec,
+                    fp_bits: fb as u32,
+                    cols,
+                    luts,
+                }));
+            }
             let (nb, ns, pilots, fp, cols);
-            if v2 {
+            if ver == 2 {
                 (nb, ns) = (num(t, "nb")?, num(t, "ns")?);
                 let pb = num(t, "pilotBits")?;
                 pilots = field(&t["pilots"], nb, pb, 0, pb as u32)?;
                 let fb = num(t, "fpBits")?;
-                let cb: Vec<usize> = t["colBits"]
-                    .as_array()
-                    .ok_or_else(bad)?
-                    .iter()
-                    .map(|n| n.as_u64().map(|n| n as usize).ok_or_else(bad))
-                    .collect::<Result<_, _>>()?;
+                let cb = col_bits(t)?;
                 let rb = fb + cb.iter().sum::<usize>();
                 if !(1..=32).contains(&fb) {
                     return Err(bad());
@@ -354,15 +448,15 @@ impl BackoffLm {
             if luts.len() != cols.len() {
                 return Err(bad());
             }
-            Ok(Table {
-                seed: num(t, "seed")? as u32,
+            Ok(Table::Phf(Phf {
+                seed,
                 nb,
                 ns,
                 pilots,
                 fp,
                 cols,
                 luts,
-            })
+            }))
         };
         let expert = |x: &Value| -> Result<Expert, String> {
             Ok(Expert {
@@ -412,5 +506,45 @@ mod tests {
         // 標頭說的槽數比紀錄陣列大：載入就回錯，不是查詢時才 panic
         let bad = r#"{"seed":0,"nb":1,"ns":100000,"pilotBits":0,"pilots":[0,9],"fpBits":12,"colBits":[4,3],"recs":[0,9],"luts":[[0,8],[0,8]]}"#;
         assert!(super::BackoffLm::load(&write(b"ZYLMBO02", bad, 16)).is_err());
+    }
+
+    /// 第 3 版：詞一元表只有「你」一筆（段長 1、四格），其他表全 0
+    fn write_v3(lut_len: usize, scl: usize) -> String {
+        use crate::testutil::{pack, temp_file};
+        // 紀錄＝指紋 16 位元‖欄 0 的碼 5‖欄 1 的碼 0；四格 XOR 起來要等於它
+        let (_, h2) = super::hash1("你");
+        let v = (h2 >> 16).max(1) | 5 << 16;
+        let cells = [v ^ 7 ^ 0xdead_beef ^ 1, 7, 0xdead_beef, 1];
+        let mut data = vec![0u8; 48 + 2 * 8 * lut_len];
+        for (i, c) in cells.iter().enumerate() {
+            data[24 + 4 * i..28 + 4 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        data[48 + 5 * 8..48 + 6 * 8].copy_from_slice(&(-3.5f64).to_le_bytes());
+        let t = |recs: usize| {
+            let (a, b) = (48, 48 + 8 * lut_len);
+            format!(
+                r#"{{"seed":0,"segLen":1,"scl":{scl},"fpBits":16,"colBits":[8,8],"recs":[{recs},24],"luts":[[{a},{}],[{b},{}]]}}"#,
+                8 * lut_len,
+                8 * lut_len
+            )
+        };
+        let flat = t(0);
+        let ex = |uni: &str| format!(r#"{{"uni":{uni},"bi":{flat},"tri":{flat},"unseen":-20}}"#);
+        let header = format!(r#"{{"word":{},"char":{}}}"#, ex(&t(24)), ex(&flat));
+        let f = temp_file("lm.bo.bin");
+        std::fs::write(&f, pack(b"ZYLMBO03", &header, 8, &data)).unwrap();
+        f.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn loads_v3_fuse() {
+        let lm = super::BackoffLm::load(&write_v3(256, 1)).unwrap();
+        assert_eq!(lm.word_unigram("你"), -3.5);
+        assert!(lm.knows_word("你"));
+        assert!(!lm.knows_word("好"));
+        assert_eq!(lm.char_sequence_log_prob("你", ('a', 'b')), -20.0);
+        // 碼本不到 2^欄位元數格（誤中時的亂碼會越界）、scl 不是段長的倍數：載入就回錯
+        assert!(super::BackoffLm::load(&write_v3(200, 1)).is_err());
+        assert!(super::BackoffLm::load(&write_v3(256, 0)).is_err());
     }
 }

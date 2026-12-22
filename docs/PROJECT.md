@@ -238,8 +238,8 @@ npm workspaces monorepo。套件之間透過各自的 `dist/` 互相引用，所
 
 **`@zhuyin/lm` 縮小**（`shrink.ts`、`backoff.ts`）
 
-- 從 lm.tsv 算好 interpolated Kneser-Ney 機率與退回權重，加權差異剪枝到 12M 筆，存成 `lm.bo.bin`（檔案 28.8MB）。
-- 表是最小完美雜湊，位元緊密存（`hashtable.ts` `PackedTable`：指紋詞二元 10、詞三元 14、字表 8 位元，4 位元機率碼、3 位元退回碼；見 [MEMORY.md](MEMORY.md) §12），引擎用記憶體映射讀。
+- 從 lm.tsv 算好 interpolated Kneser-Ney 機率與退回權重，加權差異剪枝到 12M 筆，存成 `lm.bo.bin`（檔案 25.6MB）。
+- 表是 binary fuse 4 路，位元緊密存（`hashtable.ts` `FuseTable`：指紋詞二元 10、詞三元 14、字二元 8、字三元 9 位元，4 位元機率碼、3 位元退回碼；見 [MEMORY.md](MEMORY.md) §13），引擎用記憶體映射讀。第 2 版（`PackedTable`，最小完美雜湊）見 §12。
 
 **`@zhuyin/data-pipeline`**
 

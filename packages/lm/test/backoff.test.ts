@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { LanguageModel } from '../src/model.js';
 import { BackoffLM, buildBackoff, scoreNgrams } from '../src/backoff.js';
-import { floatBits, logCodebook } from '../src/hashtable.js';
+import { FuseTable, HashTable, PackedTable, floatBits, logCodebook } from '../src/hashtable.js';
 
 const TSV = [
   '#meta\t{}',
@@ -114,5 +114,54 @@ describe('BackoffLM', () => {
     expect(re.charSequenceLogProb('xyx', ['', ''])).toBe(
       small.charSequenceLogProb('xyx', ['', '']),
     );
+  });
+
+  it('第 3 版（binary fuse）：有存的鍵查到的值與第 2 版相同；存讀檔不變；.bin 來源不能轉', async () => {
+    const { tsv, full, dir } = await fixture();
+    const scores = await scoreNgrams(full, tsv);
+    const bo = await buildBackoff(full, tsv, scores, { theta: 0, bits: 8 });
+    const lossy = { fp: 12, prob: 2, backoff: 1, uni: 4 };
+    const v2 = bo.pack(lossy);
+    const v3 = bo.pack({ ...lossy, fuse: true });
+    const file = path.join(dir, 'lm.bo.bin');
+    await v3.save(file);
+    const re = await BackoffLM.load(file);
+    expect(re.word.tri).toBeInstanceOf(FuseTable);
+    for (const w of WORDS) {
+      if (bo.word.uni.get(w, 0))
+        for (const c of [0, 1]) expect(v3.word.uni.get(w, c)).toBe(v2.word.uni.get(w, c));
+      for (const c1 of CTX) {
+        if (bo.word.bi.get2(c1, w, 0))
+          for (const c of [0, 1]) expect(v3.word.bi.get2(c1, w, c)).toBe(v2.word.bi.get2(c1, w, c));
+        for (const c2 of CTX) {
+          if (bo.word.tri.get3(c1, c2, w))
+            expect(v3.word.tri.get3(c1, c2, w)).toBe(v2.word.tri.get3(c1, c2, w));
+          expect(re.wordLogProb(w, c1, c2)).toBe(v3.wordLogProb(w, c1, c2));
+        }
+      }
+    }
+    expect(() => re.pack({ fuse: true })).toThrow();
+    expect(() => v2.pack({ fuse: true })).toThrow();
+  });
+});
+
+describe('FuseTable', () => {
+  it('兩萬筆：每筆查到的值與 PackedTable 相同、比它小；沒存的鍵誤中率約 1/2^指紋位元', () => {
+    const h = new HashTable(2);
+    const n = 20000;
+    for (let i = 0; i < n; i++) {
+      h.add(`k${i}`, 0, floatBits(-1 - (i % 97) / 10));
+      if (i % 3) h.add(`k${i}`, 1, floatBits(-(i % 13) / 4));
+    }
+    const t = h.toPerfectFloat(8);
+    const p = PackedTable.from(t, 10, [4, 3]);
+    const f = FuseTable.from(p, t.keys!);
+    expect(f.segLen).toBeGreaterThan(1);
+    expect(f.bytes).toBeLessThan(p.bytes);
+    for (let i = 0; i < n; i++)
+      for (const c of [0, 1]) expect(f.get(`k${i}`, c)).toBe(p.get(`k${i}`, c));
+    let hits = 0;
+    for (let i = 0; i < n; i++) if (f.get(`x${i}`, 0)) hits++;
+    expect(hits).toBeLessThan((3 * n) / 1024);
   });
 });

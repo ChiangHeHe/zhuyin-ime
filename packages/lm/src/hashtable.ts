@@ -358,6 +358,8 @@ export class PerfectTable implements CountTable {
     private readonly cols: Array<Uint8Array | Uint16Array>,
     /** 每欄的碼本解碼表（計數表各欄相同；機率表各欄不同） */
     readonly luts: Float64Array[],
+    /** 每槽的完整雜湊（只有剛 build 的表有，不存檔）：建第 3 版（FuseTable）用 */
+    readonly keys?: SlotKeys,
   ) {}
 
   static bucket(seed: number, nb: number): number {
@@ -462,11 +464,14 @@ export class PerfectTable implements CountTable {
       const fp = fpBits === 32 ? new Uint32Array(ns) : new Uint16Array(ns);
       const Col = bits === 16 ? Uint16Array : Uint8Array;
       const out = cols.map(() => new Col(ns));
+      const keys = { k1: new Uint32Array(ns), k2: new Uint32Array(ns) };
       for (let i = 0; i < n; i++) {
         const j = items[i]!;
         const s = slotOf[i]!;
         h2 = k2[j]!;
         fp[s] = PerfectTable.tag(fpBits === 32);
+        keys.k1[s] = k1[j]!;
+        keys.k2[s] = h2;
         for (let c = 0; c < cols.length; c++) out[c]![s] = books[c]!.encode(cols[c]![j]!);
       }
       return new PerfectTable(
@@ -478,6 +483,7 @@ export class PerfectTable implements CountTable {
         fp,
         out,
         books.map((q) => q.lut),
+        keys,
       );
     }
   }
@@ -768,5 +774,164 @@ export class PackedTable implements CountTable {
 
   get bytes(): number {
     return this.pilots.byteLength + this.recs.byteLength;
+  }
+}
+
+/** 每槽的完整雜湊 (h1, h2)；空槽兩個都是 0 */
+export interface SlotKeys {
+  k1: Uint32Array;
+  k2: Uint32Array;
+}
+
+/** fusePos 算出的四個格位（模組變數，查詢不配置） */
+const pos = new Uint32Array(4);
+
+/**
+ * 鍵 (h1, h2) 的四個格位：第一格落在 [0, scl)，其餘三格依序在後面三段裡、段內位置由 y、z 決定。
+ * 段長 L 是 2 的冪、不超過 2^16（y 的高低 16 位元各給一格）。native/src/lm.rs Fuse::found 同一套算法。
+ */
+function fusePos(seed: number, L: number, scl: number): void {
+  const x = fmix((h1 ^ seed) >>> 0);
+  const y = fmix((h2 ^ x) >>> 0);
+  const z = fmix((y ^ 0x9e3779b9) >>> 0);
+  const m = L - 1;
+  const p = pick(x, scl);
+  pos[0] = p;
+  pos[1] = (p + L) ^ (y & m);
+  pos[2] = (p + 2 * L) ^ ((y >>> 16) & m);
+  pos[3] = (p + 3 * L) ^ (z & m);
+}
+
+/**
+ * binary fuse 4 路 static function（lm.bo.bin 第 3 版；Graf & Lemire 2022 的 binary fuse filter，
+ * 每格存整筆紀錄而不只指紋）：鍵的四格紀錄 XOR 起來＝那個鍵的紀錄（指紋‖欄 0‖欄 1…，同 PackedTable）。
+ * 格數約 1.075 × 鍵數，沒有位移值、沒有空槽；查詢讀四處，彼此不相依（PackedTable 先讀位移值才知道槽在哪）。
+ * 查不存在的鍵：XOR 出來的指紋是亂的，約 1/2^fpBits 誤中（與 PackedTable 實測相同），誤中時各欄碼也是亂的，
+ * 所以碼本補到 2^欄位元數格（補的是 0＝沒存）。只能從有完整雜湊的表建（PerfectTable.keys），之後唯讀。
+ */
+export class FuseTable implements CountTable {
+  readonly recBits: number;
+
+  constructor(
+    readonly ncols: number,
+    readonly size: number,
+    readonly seed: number,
+    /** 段長（2 的冪） */
+    readonly segLen: number,
+    /** 第一格的範圍＝段數 × 段長；總格數 scl + 3·segLen */
+    readonly scl: number,
+    readonly fpBits: number,
+    readonly colBits: number[],
+    readonly recs: Uint8Array,
+    readonly luts: Float64Array[],
+  ) {
+    this.recBits = colBits.reduce((s, b) => s + b, fpBits);
+  }
+
+  /** 把 PackedTable 的每筆紀錄原樣放進 fuse 表；keys 是 t 每槽的完整雜湊（同槽位） */
+  static from(t: PackedTable, keys: SlotKeys): FuseTable {
+    const R = t.recBits;
+    // XOR 用 JS 的 32 位元運算
+    if (R > 32) throw new Error(`第 3 版每筆最多 32 位元，這張表 ${R}`);
+    const slots: number[] = [];
+    for (let s = 0; s < t.ns; s++) if (getBits(t.recs, s * R, t.fpBits)) slots.push(s);
+    const n = slots.length;
+    // 段長與格數比例照 binary fuse 原作者的 4 路參數（xor_singleheader）；鍵很少時比例放大
+    const L =
+      2 ** Math.min(16, Math.max(0, Math.floor(Math.log(Math.max(n, 2)) / Math.log(2.91) - 0.5)));
+    const factor = n < 2 ? 4 : Math.max(1.075, 0.77 + (0.305 * Math.log(600000)) / Math.log(n));
+    const scl = Math.max(1, Math.ceil(Math.round(n * factor) / L) - 3) * L;
+    const cells = scl + 3 * L;
+    const P = new Uint32Array(4 * n);
+    const cnt = new Uint32Array(cells);
+    const xr = new Uint32Array(cells);
+    const queue = new Uint32Array(cells);
+    const order = new Uint32Array(n);
+    const at = new Uint32Array(n);
+    for (let tries = 0, seed = 0x5bd1e995; tries < 100; tries++, seed = fmix(seed + 1)) {
+      cnt.fill(0);
+      xr.fill(0);
+      for (let i = 0; i < n; i++) {
+        h1 = keys.k1[slots[i]!]!;
+        h2 = keys.k2[slots[i]!]!;
+        fusePos(seed, L, scl);
+        for (let j = 0; j < 4; j++) {
+          const p = pos[j]!;
+          P[4 * i + j] = p;
+          cnt[p]!++;
+          xr[p]! ^= i;
+        }
+      }
+      // peeling：反覆拿掉「只剩一個鍵」的格，那個鍵就由這格決定
+      let qn = 0;
+      for (let c = 0; c < cells; c++) if (cnt[c] === 1) queue[qn++] = c;
+      let done = 0;
+      while (qn) {
+        const c = queue[--qn]!;
+        if (cnt[c] !== 1) continue;
+        const i = xr[c]!;
+        order[done] = i;
+        at[done++] = c;
+        for (let j = 0; j < 4; j++) {
+          const p = P[4 * i + j]!;
+          xr[p]! ^= i;
+          if (--cnt[p]! === 1) queue[qn++] = p;
+        }
+      }
+      if (done < n) continue; // 有環（兩鍵四格相同等）：換 seed 重來
+      // 倒序填值：後拿掉的鍵的格不會再被先拿掉的鍵改到
+      const V = new Uint32Array(cells);
+      for (let d = n - 1; d >= 0; d--) {
+        const i = order[d]!;
+        const c = at[d]!;
+        let v = getBits(t.recs, slots[i]! * R, R);
+        for (let j = 0; j < 4; j++) if (P[4 * i + j] !== c) v ^= V[P[4 * i + j]!]!;
+        V[c] = v;
+      }
+      const recs = packedBytes(cells, R);
+      for (let c = 0; c < cells; c++) if (V[c]) setBits(recs, c * R, R, V[c]!);
+      const luts = t.luts.map((l, c) => {
+        const a = new Float64Array(2 ** t.colBits[c]!);
+        a.set(l);
+        return a;
+      });
+      return new FuseTable(t.ncols, n, seed, L, scl, t.fpBits, t.colBits, recs, luts);
+    }
+    throw new Error(`fuse 表 ${n} 筆建不起來（100 個 seed 都失敗）`);
+  }
+
+  get(key: string, col = 0): number {
+    hashKey(key);
+    return this.found(col);
+  }
+
+  get2(x: string, y: string, col = 0): number {
+    hash2(x, y);
+    return this.found(col);
+  }
+
+  get3(x: string, y: string, z: string, col = 0): number {
+    hash3(x, y, z);
+    return this.found(col);
+  }
+
+  private found(col: number): number {
+    fusePos(this.seed, this.segLen, this.scl);
+    const R = this.recBits;
+    const r = this.recs;
+    const v =
+      (getBits(r, pos[0]! * R, R) ^
+        getBits(r, pos[1]! * R, R) ^
+        getBits(r, pos[2]! * R, R) ^
+        getBits(r, pos[3]! * R, R)) >>>
+      0;
+    if (v % 2 ** this.fpBits !== (h2 >>> (32 - this.fpBits) || 1)) return 0;
+    let off = this.fpBits;
+    for (let c = 0; c < col; c++) off += this.colBits[c]!;
+    return this.luts[col]![Math.floor(v / 2 ** off) % 2 ** this.colBits[col]!]!;
+  }
+
+  get bytes(): number {
+    return this.recs.byteLength;
   }
 }

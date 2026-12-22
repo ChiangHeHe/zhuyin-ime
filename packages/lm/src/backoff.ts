@@ -12,10 +12,10 @@
 import { createReadStream } from 'node:fs';
 import { open, readFile, rename } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { HashTable, PackedTable, PerfectTable, floatBits } from './hashtable.js';
+import { FuseTable, HashTable, PackedTable, PerfectTable, floatBits } from './hashtable.js';
 import type { LanguageModel, LmJson, NgramIndex } from './model.js';
 
-type Table = PerfectTable | PackedTable;
+type Table = PerfectTable | PackedTable | FuseTable;
 
 interface Expert {
   /** 詞 → 欄 0：log P1(w)；欄 1：log α(w 當二元上下文) */
@@ -90,30 +90,42 @@ export class BackoffLM {
    * 機率欄 prob 位元、二元表退回欄 backoff 位元
    * （最佳 k-means 碼本）；一元表兩欄 uni 位元（均勻碼本），指紋不減（表小，
    * 誤中會讓 knowsWord 把執行中加的使用者詞當成認得的詞）。沒給的不減位元（全沒給時與原表逐位元相同）。
+   * fuse：每張表再換成 FuseTable（第 3 版），紀錄相同；只有 buildBackoff 剛建好的表（帶完整雜湊）能換。
    */
   pack(o: Partial<PackOptions> = {}): BackoffLM {
     // fp 給四個數時依序是詞二、詞三、字二、字三
     const fp = (i: number): number | undefined => (typeof o.fp === 'number' ? o.fp : o.fp?.[i]);
+    const tab = (
+      t: Table,
+      fpBits: number | undefined,
+      cols: Array<number | undefined>,
+      uni = false,
+    ) => {
+      if (t instanceof FuseTable) throw new Error('第 3 版的模型不能重新打包：要從 lm.tsv 建');
+      const p = PackedTable.from(t, fpBits, cols, uni);
+      if (!o.fuse) return p;
+      const keys = t instanceof PerfectTable ? t.keys : undefined;
+      if (!keys) throw new Error('第 3 版要從 lm.tsv 建（需要每筆的完整雜湊，.bin 裡沒有）');
+      return FuseTable.from(p, keys);
+    };
     const expert = (x: Expert, e: number): Expert => ({
       unseen: x.unseen,
-      uni: PackedTable.from(x.uni, undefined, [o.uni, o.uni], true),
-      bi: PackedTable.from(x.bi, fp(2 * e), [o.prob, o.backoff]),
-      tri: PackedTable.from(x.tri, fp(2 * e + 1), [o.prob]),
+      uni: tab(x.uni, undefined, [o.uni, o.uni], true),
+      bi: tab(x.bi, fp(2 * e), [o.prob, o.backoff]),
+      tri: tab(x.tri, fp(2 * e + 1), [o.prob]),
     });
     return new BackoffLM(expert(this.word, 0), expert(this.char, 1), this.meta);
   }
 
   /**
-   * 第 2 版：magic、u32 標頭長度、JSON 標頭，之後是 8 位元組對齊的陣列（每表的位移值、紀錄，每欄的碼本）。
-   * 還不是緊密格式的表先無損轉換（pack()）。
+   * magic、u32 標頭長度、JSON 標頭，之後是 8 位元組對齊的陣列。第 2 版（全是 PackedTable）每表存位移值、紀錄、
+   * 每欄的碼本；第 3 版（全是 FuseTable）每表存紀錄、每欄的碼本。其他情形先無損轉成第 2 版（pack()）。
    */
   async save(file: string): Promise<void> {
-    if (
-      ![this.word, this.char].every((x) =>
-        [x.uni, x.bi, x.tri].every((t) => t instanceof PackedTable),
-      )
-    )
-      return this.pack().save(file);
+    const all = (C: typeof PackedTable | typeof FuseTable): boolean =>
+      [this.word, this.char].every((x) => [x.uni, x.bi, x.tri].every((t) => t instanceof C));
+    const v3 = all(FuseTable);
+    if (!v3 && !all(PackedTable)) return this.pack().save(file);
     const blobs: Uint8Array[] = [];
     let off = 0;
     const put = (a: ArrayBufferView): Blob => {
@@ -125,7 +137,18 @@ export class BackoffLM {
       off += pad;
       return [at, a.byteLength];
     };
-    const table = (x: Table): BinTable2 => {
+    const table = (x: Table): BinTable2 | BinTable3 => {
+      if (x instanceof FuseTable)
+        return {
+          size: x.size,
+          seed: x.seed,
+          segLen: x.segLen,
+          scl: x.scl,
+          fpBits: x.fpBits,
+          colBits: x.colBits,
+          recs: put(x.recs),
+          luts: x.luts.map(put),
+        };
       const t = x as PackedTable;
       return {
         size: t.size,
@@ -140,7 +163,7 @@ export class BackoffLM {
         luts: t.luts.map(put),
       };
     };
-    const expert = (x: Expert): BinExpert<BinTable2> => ({
+    const expert = (x: Expert): BinExpert<BinTable2 | BinTable3> => ({
       unseen: x.unseen,
       uni: table(x.uni),
       bi: table(x.bi),
@@ -150,11 +173,12 @@ export class BackoffLM {
       JSON.stringify({ meta: this.meta, word: expert(this.word), char: expert(this.char) }),
       'utf8',
     );
-    const start = Math.ceil((MAGIC2.length + 4 + header.length) / 8) * 8;
+    const magic = v3 ? MAGIC3 : MAGIC2;
+    const start = Math.ceil((magic.length + 4 + header.length) / 8) * 8;
     const head = Buffer.alloc(start);
-    head.write(MAGIC2, 0, 'latin1');
-    head.writeUInt32LE(header.length, MAGIC2.length);
-    header.copy(head, MAGIC2.length + 4);
+    head.write(magic, 0, 'latin1');
+    head.writeUInt32LE(header.length, magic.length);
+    header.copy(head, magic.length + 4);
     // 先寫暫存檔再改名：中斷時不留下截斷的模型
     const tmp = `${file}.tmp`;
     const fh = await open(tmp, 'w');
@@ -172,13 +196,13 @@ export class BackoffLM {
     if (buf.byteOffset % 8) buf = new Uint8Array(buf);
     const nb = Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
     const magic = nb.toString('latin1', 0, MAGIC.length);
-    if (magic !== MAGIC && magic !== MAGIC2) throw new Error(`${file} 不是退回式模型`);
+    if (![MAGIC, MAGIC2, MAGIC3].includes(magic)) throw new Error(`${file} 不是退回式模型`);
     const hlen = nb.readUInt32LE(MAGIC.length);
     const h0 = MAGIC.length + 4;
     const h = JSON.parse(nb.toString('utf8', h0, h0 + hlen)) as {
       meta: LmJson['meta'];
-      word: BinExpert<BinTable & BinTable2>;
-      char: BinExpert<BinTable & BinTable2>;
+      word: BinExpert<BinAny>;
+      char: BinExpert<BinAny>;
     };
     const base = buf.byteOffset + Math.ceil((h0 + hlen) / 8) * 8;
     const view = <T>(
@@ -186,7 +210,19 @@ export class BackoffLM {
       [o, n]: Blob,
     ): T => new C(buf.buffer as ArrayBuffer, base + o, n / C.BYTES_PER_ELEMENT);
     const bytes = ([o, n]: Blob): Uint8Array => new Uint8Array(buf.buffer, base + o, n);
-    const table = (t: BinTable & BinTable2): Table => {
+    const table = (t: BinAny): Table => {
+      if (magic === MAGIC3)
+        return new FuseTable(
+          t.colBits.length,
+          t.size,
+          t.seed,
+          t.segLen,
+          t.scl,
+          t.fpBits,
+          t.colBits,
+          bytes(t.recs),
+          t.luts.map((a) => view(Float64Array, a)),
+        );
       if (magic === MAGIC2) {
         const luts = t.luts.map((a) => view(Float64Array, a));
         return new PackedTable(
@@ -217,7 +253,7 @@ export class BackoffLM {
         t.luts.map((a) => view(Float64Array, a)),
       );
     };
-    const expert = (x: BinExpert<BinTable & BinTable2>): Expert => ({
+    const expert = (x: BinExpert<BinAny>): Expert => ({
       unseen: x.unseen,
       uni: table(x.uni),
       bi: table(x.bi),
@@ -227,16 +263,29 @@ export class BackoffLM {
   }
 }
 
-/** 第 1 版（PerfectTable 原樣，只剩讀）與第 2 版（PackedTable） */
+/** 第 1 版（PerfectTable 原樣，只剩讀）、第 2 版（PackedTable）、第 3 版（FuseTable） */
 const MAGIC = 'ZYLMBO01';
 const MAGIC2 = 'ZYLMBO02';
+const MAGIC3 = 'ZYLMBO03';
 type Blob = [offset: number, bytes: number];
 export interface PackOptions {
   fp: number | [number, number, number, number];
   prob: number;
   backoff: number;
   uni: number;
+  fuse: boolean;
 }
+interface BinTable3 {
+  size: number;
+  seed: number;
+  segLen: number;
+  scl: number;
+  fpBits: number;
+  colBits: number[];
+  recs: Blob;
+  luts: Blob[];
+}
+type BinAny = BinTable & BinTable2 & BinTable3;
 interface BinTable2 {
   size: number;
   seed: number;
